@@ -1,7 +1,10 @@
 """Source-level compatibility checks. Not a firmware or hardware test."""
 import csv
 import re
+import runpy
+import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 root = Path(__file__).resolve().parents[1]
 
@@ -58,3 +61,25 @@ rows = csv.reader(line for line in (root / "partitions.csv").read_text().splitli
 slots = {row[2].strip(): int(row[4].strip(), 0) for row in rows if row[1].strip() == "app"}
 assert slots == {"ota_0": 0x260000, "ota_1": 0x140000}, "Review OTA layout before migrating existing devices"
 print("PASS: saved GPIO/effect IDs, settings-handler contracts, conflict markers and OTA layout")
+
+with tempfile.TemporaryDirectory(prefix="nuki-package-check-") as folder:
+    project = Path(folder)
+    release = project / "release"
+    updater = project / "updater/release/esp32s3oct/updater.bin"
+    updater.parent.mkdir(parents=True)
+    updater.write_bytes(b"updater-image")
+    class Environment(dict):
+        def GetProjectOption(self, key):
+            return str(release)
+        def AddPostAction(self, *args):
+            pass
+    env = Environment(BOARD="nuki-esp32-s3-oct", BOARD_MCU="esp32s3", PROJECT_DIR=str(project))
+    script = runpy.run_path(str(root / "pio_package_post.py"), init_globals={"Import": lambda _: None, "env": env})
+    for suffix, contents in ((".elf", b"debug-symbols"), (".bin", b"main-image")):
+        firmware = project / ("firmware" + suffix)
+        firmware.write_bytes(contents)
+        script["copy_files"]([], [SimpleNamespace(get_abspath=lambda: str(firmware))], env)
+        assert (release / ("esp32s3oct/nuki_hub_esp32s3oct" + suffix)).read_bytes() == contents
+    assert (release / "esp32s3oct/nuki_hub_updater_esp32s3oct.bin").read_bytes() == b"updater-image"
+    assert not (release / "esp32s3oct/nuki_hub_updater_esp32s3oct.elf").exists()
+print("PASS: application and updater artifact packaging")

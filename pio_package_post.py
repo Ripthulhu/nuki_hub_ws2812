@@ -40,7 +40,8 @@ def copy_files(source, target, env):
 
     if "firmware" in file.stem:
         shutil.copy(file, f"{target_dir}/nuki_hub_{board}{file.suffix}")
-        shutil.copy(f"{project_dir}/updater/release/{board}/updater.bin", f"{target_dir}/nuki_hub_updater_{board}{file.suffix}")
+        if file.suffix == ".bin":
+            shutil.copy(f"{project_dir}/updater/release/{board}/updater.bin", f"{target_dir}/nuki_hub_updater_{board}.bin")
     elif "bootloader" in file.stem:
         shutil.copy(file, f"{target_dir}/nuki_hub_bootloader_{board}{file.suffix}")
     elif "partitions" in file.stem:
