@@ -48,6 +48,7 @@
 #define preference_ssd1306_sda (char*)"ssd1306sda"
 #define preference_ssd1306_scl (char*)"ssd1306scl"
 #define preference_ssd1306_address (char*)"ssd1306adr"
+#define preference_ssd1306_clock (char*)"ssd1306hz"
 #define preference_ssd1306_second_enabled (char*)"ssd1306e2"
 #define preference_ssd1306_second_sda (char*)"ssd1306sd2"
 #define preference_ssd1306_second_scl (char*)"ssd1306sc2"
@@ -286,6 +287,7 @@ inline void initPreferences(Preferences* preferences)
         preferences->putInt(preference_ssd1306_sda, -1);
         preferences->putInt(preference_ssd1306_scl, -1);
         preferences->putInt(preference_ssd1306_address, 60);
+        preferences->putInt(preference_ssd1306_clock, 1000000);
         preferences->putInt(preference_ssd1306_second_sda, -1);
         preferences->putInt(preference_ssd1306_second_scl, -1);
         preferences->putInt(preference_ssd1306_second_address, 60);
@@ -571,6 +573,7 @@ private:
         preference_started_before, preference_config_version, preference_device_id_lock, preference_device_id_opener, preference_nuki_id_lock, preference_nuki_id_opener,
         preference_mqtt_broker, preference_mqtt_broker_port, preference_mqtt_user, preference_mqtt_password, preference_mqtt_log_enabled, preference_check_updates,
         preference_ws2812_gpio, preference_ws2812_brightness, preference_ssd1306_enabled, preference_ssd1306_sda, preference_ssd1306_scl, preference_ssd1306_address,
+        preference_ssd1306_clock,
         preference_ssd1306_second_enabled, preference_ssd1306_second_sda, preference_ssd1306_second_scl, preference_ssd1306_second_address,
         preference_webserver_enabled, preference_lock_enabled, preference_lock_pin_status, preference_mqtt_lock_path, preference_opener_enabled, preference_opener_pin_status,
         preference_opener_continuous_mode, preference_lock_max_keypad_code_count, preference_opener_max_keypad_code_count, preference_update_time, preference_time_server,
@@ -634,6 +637,7 @@ private:
         preference_query_interval_configuration, preference_query_interval_battery, preference_query_interval_keypad, preference_command_nr_of_retries,
         preference_task_size_network, preference_task_size_nuki, preference_authlog_max_entries, preference_keypad_max_entries, preference_timecontrol_max_entries,
         preference_ws2812_gpio, preference_ws2812_brightness, preference_ssd1306_sda, preference_ssd1306_scl, preference_ssd1306_address,
+        preference_ssd1306_clock,
         preference_ssd1306_second_sda, preference_ssd1306_second_scl, preference_ssd1306_second_address,
         preference_ble_tx_power, preference_network_custom_mdc, preference_network_custom_clk, preference_network_custom_phy, preference_network_custom_addr,
         preference_network_custom_irq, preference_network_custom_rst, preference_network_custom_cs, preference_network_custom_sck, preference_network_custom_miso,

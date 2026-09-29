@@ -30,10 +30,16 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Set up Node for OLED pixel checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Check fork compatibility contracts
         run: |
           python3 test/check_fork.py
           python3 test/check_gpio_runtime.py
+          python3 test/check_oled.py
 
       - name: Cache PlatformIO
         uses: actions/cache@v4

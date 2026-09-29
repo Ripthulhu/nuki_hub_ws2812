@@ -18,22 +18,34 @@ def function(path, signature):
     return text[start:end]
 
 
+assert "pollInputs();" not in function("src/Gpio.cpp", "void Gpio::ws2812Task(")
+assert function("src/Gpio.cpp", "void Gpio::update(").index("pollInputs();") < function("src/Gpio.cpp", "void Gpio::update(").index("if(_ws2812Task")
+
 source = r'''
-#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <string>
 #include <vector>
 bool inIsr = false;
+struct portMUX_TYPE { bool held = false; };
+void enter(portMUX_TYPE* mux) { assert(!mux->held); mux->held = true; }
+void leave(portMUX_TYPE* mux) { assert(mux->held); mux->held = false; }
+void portENTER_CRITICAL_ISR(portMUX_TYPE* mux) { assert(inIsr); enter(mux); }
+void portEXIT_CRITICAL_ISR(portMUX_TYPE* mux) { assert(inIsr); leave(mux); }
+void portENTER_CRITICAL(portMUX_TYPE* mux) { assert(!inIsr); enter(mux); }
+void portEXIT_CRITICAL(portMUX_TYPE* mux) { assert(!inIsr); leave(mux); }
 struct Gpio {
     static Gpio* _inst;
-    std::atomic<bool> _inputPollPending{false};
+    static bool _inputPollPending;
+    static portMUX_TYPE _inputPollMux;
     int polls = 0;
-    void onTimer() { assert(!inIsr); ++polls; }
+    void onTimer() { assert(!inIsr && !_inputPollMux.held); ++polls; }
     static void isrOnTimer();
     void pollInputs();
 };
 Gpio* Gpio::_inst = nullptr;
+bool Gpio::_inputPollPending = false;
+portMUX_TYPE Gpio::_inputPollMux;
 struct PsychicWebParameter {
     std::string key, text;
     const std::string& value() const { return text; }
@@ -61,10 +73,10 @@ int main() {
     inIsr = true;
     Gpio::isrOnTimer();
     Gpio::isrOnTimer();
-    assert(gpio.polls == 0 && gpio._inputPollPending.load());
+    assert(gpio.polls == 0 && gpio._inputPollPending);
     inIsr = false;
     gpio.pollInputs();
-    assert(gpio.polls == 1 && !gpio._inputPollPending.load());
+    assert(gpio.polls == 1 && !gpio._inputPollPending);
     gpio.pollInputs();
     assert(gpio.polls == 1);
     inIsr = true;

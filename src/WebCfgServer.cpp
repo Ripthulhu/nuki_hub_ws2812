@@ -4943,6 +4943,7 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
     int ssd1306Sda = _preferences->getInt(preference_ssd1306_sda, -1);
     int ssd1306Scl = _preferences->getInt(preference_ssd1306_scl, -1);
     int ssd1306Address = _preferences->getInt(preference_ssd1306_address, 60);
+    int ssd1306Clock = _preferences->getInt(preference_ssd1306_clock, 1000000);
     bool ssd1306SecondEnabled = _preferences->getBool(preference_ssd1306_second_enabled, false);
     int ssd1306SecondSda = _preferences->getInt(preference_ssd1306_second_sda, -1);
     int ssd1306SecondScl = _preferences->getInt(preference_ssd1306_second_scl, -1);
@@ -4984,6 +4985,8 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
     if(request->hasParam("SSDSCL")) ssd1306Scl = request->getParam("SSDSCL")->value().toInt();
     if(request->hasParam("SSDADDR")) ssd1306Address = request->getParam("SSDADDR")->value().toInt();
     if(ssd1306Address < 1 || ssd1306Address > 127) ssd1306Address = 60;
+    if(request->hasParam("SSDCLK")) ssd1306Clock = request->getParam("SSDCLK")->value().toInt();
+    if(ssd1306Clock != 100000 && ssd1306Clock != 400000 && ssd1306Clock != 1000000) ssd1306Clock = 400000;
     if(request->hasParam("SSD2ENA")) ssd1306SecondEnabled = isParameterTrue(request, "SSD2ENA");
     if(request->hasParam("SSD2SDA")) ssd1306SecondSda = request->getParam("SSD2SDA")->value().toInt();
     if(request->hasParam("SSD2SCL")) ssd1306SecondScl = request->getParam("SSD2SCL")->value().toInt();
@@ -5020,6 +5023,7 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
     _preferences->putInt(preference_ssd1306_sda, ssd1306Sda);
     _preferences->putInt(preference_ssd1306_scl, ssd1306Scl);
     _preferences->putInt(preference_ssd1306_address, ssd1306Address);
+    _preferences->putInt(preference_ssd1306_clock, ssd1306Clock);
     _preferences->putBool(preference_ssd1306_second_enabled, ssd1306SecondEnabled);
     _preferences->putInt(preference_ssd1306_second_sda, ssd1306SecondSda);
     _preferences->putInt(preference_ssd1306_second_scl, ssd1306SecondScl);
@@ -6159,6 +6163,10 @@ esp_err_t WebCfgServer::buildGpioConfigHtml(PsychicRequest *request, PsychicResp
 
     response.print("<h3>SSD1306 Status Displays (128x32)</h3>");
     response.print("<table>");
+    const std::vector<std::pair<String, String>> displayClocks = {
+        {"100000", "100 kHz"}, {"400000", "400 kHz"}, {"1000000", "1 MHz (overclock)"}
+    };
+    printDropDown(&response, "SSDCLK", "Display I2C speed", String(_preferences->getInt(preference_ssd1306_clock, 1000000)), displayClocks, "");
     printCheckBox(&response, "SSDENA", "Enable SSD1306 display 1", _preferences->getBool(preference_ssd1306_enabled, false), "");
     printInputField(&response, "SSDSDA", "Display 1 I2C SDA GPIO", _preferences->getInt(preference_ssd1306_sda, -1), 3, "");
     printInputField(&response, "SSDSCL", "Display 1 I2C SCL GPIO", _preferences->getInt(preference_ssd1306_scl, -1), 3, "");

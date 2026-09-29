@@ -44,7 +44,7 @@ handler = web.split("void WebCfgServer::processGpioArgs(", 1)[1].split("esp_err_
 for key in ("RETGPIO", "SSDENA", "SSD2ENA"):
     assert f'isParameterTrue(request, "{key}")' in handler, f"Checkbox duplicates not handled: {key}"
 for key in ("WSBRIGHT", "WSBR", "WSFX", "WSTEST", "SSDTEST", "SSDSDA", "SSDSCL", "SSDADDR",
-            "SSD2SDA", "SSD2SCL", "SSD2ADDR"):
+            "SSD2SDA", "SSD2SCL", "SSD2ADDR", "SSDCLK"):
     assert f'"{key}"' in handler, f"Missing fork setting: {key}"
 assert "_gpio->availablePins()" in handler
 assert "std::find(roles.begin(), roles.end(), role)" in handler

@@ -12,6 +12,8 @@
 #include "networkDevices/W5500Definitions.h"
 
 Gpio* Gpio::_inst = nullptr;
+portMUX_TYPE Gpio::_inputPollMux = portMUX_INITIALIZER_UNLOCKED;
+bool Gpio::_inputPollPending = false;
 
 namespace
 {
@@ -157,13 +159,19 @@ void Gpio::onTimer()
 
 void Gpio::isrOnTimer()
 {
-    // Callbacks may allocate or take driver mutexes; run them in the worker.
-    _inst->_inputPollPending.store(true, std::memory_order_relaxed);
+    // Callbacks may allocate or take driver mutexes; defer them to update().
+    portENTER_CRITICAL_ISR(&_inputPollMux);
+    _inputPollPending = true;
+    portEXIT_CRITICAL_ISR(&_inputPollMux);
 }
 
 void Gpio::pollInputs()
 {
-    if(_inputPollPending.exchange(false, std::memory_order_relaxed)) onTimer();
+    portENTER_CRITICAL(&_inputPollMux);
+    bool pending = _inputPollPending;
+    _inputPollPending = false;
+    portEXIT_CRITICAL(&_inputPollMux);
+    if(pending) onTimer();
 }
 
 void Gpio::init()
@@ -204,7 +212,6 @@ void Gpio::ws2812Task(void* parameter)
     {
         if(gpio != nullptr && gpio->_ws2812 != nullptr)
         {
-            gpio->pollInputs();
             gpio->_ws2812->update();
         }
         vTaskDelayUntil(&wakeTime, pdMS_TO_TICKS(10));
@@ -841,9 +848,10 @@ void Gpio::addCallback(std::function<void(const GpioAction&, const int&)> callba
 
 void Gpio::update()
 {
+    // Run callbacks with the network loop that owns their MQTT state map.
+    pollInputs();
     if(_ws2812Task == nullptr)
     {
-        pollInputs();
         if(_ws2812 != nullptr) _ws2812->update();
     }
     if(_statusDisplayTask == nullptr && _statusDisplay != nullptr)

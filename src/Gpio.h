@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <atomic>
 #include <functional>
 #include <Preferences.h>
 #include <vector>
@@ -123,8 +122,8 @@ private:
     static void statusDisplayTask(void* parameter);
     void startWs2812Task();
     void pollInputs();
-    static_assert(std::atomic<bool>::is_always_lock_free, "ISR flag must not block");
-    std::atomic<bool> _inputPollPending{false};
+    static portMUX_TYPE _inputPollMux;
+    static bool _inputPollPending;
 
 #if defined(CONFIG_IDF_TARGET_ESP32C3)
     //Based on https://docs.espressif.com/projects/esp-idf/en/latest/esp32c3/api-reference/peripherals/gpio.html and https://www.espressif.com/sites/default/files/documentation/esp32-c3_datasheet_en.pdf
