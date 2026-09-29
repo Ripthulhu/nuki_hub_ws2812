@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <atomic>
 #include <functional>
 #include <Preferences.h>
 #include <vector>
@@ -8,6 +9,8 @@
 #include "freertos/task.h"
 #include "Ws2812StatusLed.h"
 #include "Ssd1306StatusDisplay.h"
+
+class String;
 
 enum class PinRole
 {
@@ -37,8 +40,13 @@ enum class PinRole
     OutputHighNetworkConnected,
     OutputHighBluetoothCommError,
     OutputHighBluetoothComm,
-    Ws2812Data,
-    Ssd1306I2c
+    // Values 26 and 27 are persisted by existing WS2812/OLED installations.
+    Ws2812Data = 26,
+    Ssd1306I2c = 27,
+    DoorSensorDoorOpenOnConnected = 28,
+    DoorSensorDoorClosedOnConnected,
+    OutputHighDoorOpen,
+    OutputHighDoorClosed,
 };
 
 enum class GpioAction
@@ -55,6 +63,8 @@ enum class GpioAction
     DeactivateRTO,
     DeactivateCM,
     GeneralInput,
+    DoorSensorOpen,
+    DoorSensorClosed,
     None
 };
 
@@ -100,16 +110,21 @@ public:
     void triggerStatusDisplayDoorbell(bool locked);
 
     void setPinOutput(const uint8_t& pin, const uint8_t& state);
+    void setPinOutput(const std::vector<uint8_t>& pins, const uint8_t& state);
     void setPins();
 
 private:
     void IRAM_ATTR notify(const GpioAction& action, const int& pin);
     void IRAM_ATTR onTimer();
     bool IRAM_ATTR isTriggered(const PinEntry& pinEntry);
-    GpioAction IRAM_ATTR getGpioAction(const PinRole& role) const;
+    GpioAction IRAM_ATTR getGpioAction(const PinEntry& entry) const;
     static void IRAM_ATTR isrOnTimer();
     static void ws2812Task(void* parameter);
+    static void statusDisplayTask(void* parameter);
     void startWs2812Task();
+    void pollInputs();
+    static_assert(std::atomic<bool>::is_always_lock_free, "ISR flag must not block");
+    std::atomic<bool> _inputPollPending{false};
 
 #if defined(CONFIG_IDF_TARGET_ESP32C3)
     //Based on https://docs.espressif.com/projects/esp-idf/en/latest/esp32c3/api-reference/peripherals/gpio.html and https://www.espressif.com/sites/default/files/documentation/esp32-c3_datasheet_en.pdf
@@ -164,7 +179,11 @@ private:
         PinRole::GeneralOutput,
         PinRole::Ws2812Data,
         PinRole::Ssd1306I2c,
-        PinRole::Ethernet
+        PinRole::Ethernet,
+        PinRole::DoorSensorDoorOpenOnConnected,
+        PinRole::DoorSensorDoorClosedOnConnected,
+        PinRole::OutputHighDoorOpen,
+        PinRole::OutputHighDoorClosed,
     };
 
     std::vector<PinEntry> _pinConfiguration;
@@ -176,6 +195,7 @@ private:
     std::vector<uint8_t> _triggerState;
     hw_timer_t* timer = nullptr;
     TaskHandle_t _ws2812Task = nullptr;
+    TaskHandle_t _statusDisplayTask = nullptr;
 
     bool _first = true;
 

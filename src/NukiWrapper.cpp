@@ -38,6 +38,11 @@ NukiWrapper::NukiWrapper(const std::string& deviceName, NukiDeviceId* deviceId, 
     memset(&_keyTurnerState, sizeof(NukiLock::KeyTurnerState), 0);
     _keyTurnerState.lockState = NukiLock::LockState::Undefined;
 
+#ifndef NUKI_HUB_UPDATER
+    _pinsHighWhenDoorClosed = _gpio->getPinsWithRole(PinRole::OutputHighDoorClosed);
+    _pinsHighWhenDoorOpen = _gpio->getPinsWithRole(PinRole::OutputHighDoorOpen);
+#endif
+
     network->setLockActionReceivedCallback(nukiInst->onLockActionReceivedCallback);
     network->setOfficialUpdateReceivedCallback(nukiInst->onOfficialUpdateReceivedCallback);
     network->setConfigUpdateReceivedCallback(nukiInst->onConfigUpdateReceivedCallback);
@@ -247,62 +252,49 @@ const bool NukiWrapper::hasConnected() const
     return _hasConnected;
 }
 
-void NukiWrapper::update(bool reboot)
+bool NukiWrapper::checkPaired()
 {
-    wdt_hal_context_t rtc_wdt_ctx = RWDT_HAL_CONTEXT_DEFAULT();
-    wdt_hal_write_protect_disable(&rtc_wdt_ctx);
-    wdt_hal_feed(&rtc_wdt_ctx);
-    wdt_hal_write_protect_enable(&rtc_wdt_ctx);
-    if(!_paired)
+    if (_paired) return true;
+
+    Log->println("Nuki lock start pairing");
+    _preferences->getBool(preference_register_as_app) ? Log->println("Pairing as app") : Log->println("Pairing as bridge");
+    _network->publishBleAddress("");
+
+    Nuki::AuthorizationIdType idType = _preferences->getBool(preference_register_as_app) ?
+                                       Nuki::AuthorizationIdType::App :
+                                       Nuki::AuthorizationIdType::Bridge;
+
+    if(_nukiLock.pairNuki(idType) == Nuki::PairingResult::Success)
     {
-        Log->println("Nuki lock start pairing");
-        _preferences->getBool(preference_register_as_app) ? Log->println("Pairing as app") : Log->println("Pairing as bridge");
-        _network->publishBleAddress("");
-
-        Nuki::AuthorizationIdType idType = _preferences->getBool(preference_register_as_app) ?
-                                           Nuki::AuthorizationIdType::App :
-                                           Nuki::AuthorizationIdType::Bridge;
-
-        if(_nukiLock.pairNuki(idType) == Nuki::PairingResult::Success)
-        {
-            Log->println("Nuki paired");
-            _paired = true;
-            _network->publishBleAddress(_nukiLock.getBleAddress().toString());
-        }
-        else
-        {
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(200 / portTICK_PERIOD_MS);
-            return;
-        }
+        Log->println("Nuki paired");
+        _network->publishBleAddress(_nukiLock.getBleAddress().toString());
+        return true;
     }
 
+    espDelayAck(200);
+    return false;
+}
+
+void NukiWrapper::checkRestartByBeacon(const int64_t& ts)
+{
     int64_t lastReceivedBeaconTs = _nukiLock.getLastReceivedBeaconTs();
-    int64_t ts = espMillis();
-    uint8_t queryCommands = _network->queryCommands();
 
     if(_restartBeaconTimeout > 0 &&
-            ts > 60000 &&
-            lastReceivedBeaconTs > 0 &&
-            _disableBleWatchdogTs < ts &&
-            (ts - lastReceivedBeaconTs > _restartBeaconTimeout * 1000))
+        ts > 60000 &&
+        lastReceivedBeaconTs > 0 &&
+        _disableBleWatchdogTs < ts &&
+        (ts - lastReceivedBeaconTs > _restartBeaconTimeout * 1000))
     {
         Log->print("No BLE beacon received from the lock for ");
         Log->print((ts - lastReceivedBeaconTs) / 1000);
         Log->println(" seconds, signalling to restart BLE controller.");
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(200 / portTICK_PERIOD_MS);
+        espDelayAck(200);
         _restartController = 2;
     }
+}
 
-    _nukiLock.updateConnectionState();
-
+void NukiWrapper::checkLockAction(const int64_t& ts)
+{
     if(_nukiOfficial->getOffCommandExecutedTs() > 0 && ts >= _nukiOfficial->getOffCommandExecutedTs())
     {
         _nextLockAction = _offCommand;
@@ -357,6 +349,26 @@ void NukiWrapper::update(bool reboot)
             _nextLockAction = (NukiLock::LockAction) 0xff;
         }
     }
+}
+
+void NukiWrapper::checkDoorSensorOverride()
+{
+    _requestDoorSensorOverride = _requestDoorSensorOverride == DoorSensorOverride::NoOverride ? _network->getRequestDoorSensorOverride() : _requestDoorSensorOverride;
+    if (_requestDoorSensorOverride != DoorSensorOverride::NoOverride)
+    {
+        Log->print("Door sensor override requested: ");
+        Log->print(_requestDoorSensorOverride == DoorSensorOverride::DoorOpen ? "open" : "closed");
+        Log->print(" ... ");
+
+        Nuki::CmdResult r = _nukiLock.setDoorSensorState(_requestDoorSensorOverride == DoorSensorOverride::DoorOpen);
+        Log->println(r == Nuki::CmdResult::Success ? "success" : "failed");
+        _network->publishOverrideDoorSensorOverrideResult(r == Nuki::CmdResult::Success ? "success" : "failed");
+        _requestDoorSensorOverride = DoorSensorOverride::NoOverride;
+    }
+}
+
+void NukiWrapper::checkLockStateUpdate(const int64_t& ts, const uint8_t& queryCommands)
+{
     if(_nukiOfficial->getStatusUpdated() || _statusUpdated || _nextLockStateUpdateTs == 0 || ts >= _nextLockStateUpdateTs || (queryCommands & QUERY_COMMAND_LOCKSTATE) > 0)
     {
         Log->println("Updating Lock state based on status, timer or query");
@@ -366,81 +378,102 @@ void NukiWrapper::update(bool reboot)
 
         if(_statusUpdated)
         {
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(500 / portTICK_PERIOD_MS);
+            espDelayAck(500);
         }
     }
+}
+
+void NukiWrapper::checkQueries(const int64_t& ts, const uint8_t& queryCommands)
+{
+    if(_statusUpdated) return;
+
+    if(_nextBatteryReportTs == 0 || ts > _nextBatteryReportTs || (queryCommands & QUERY_COMMAND_BATTERY) > 0)
+    {
+        Log->println("Updating Lock battery state based on timer or query");
+        _nextBatteryReportTs = ts + _intervalBattery * 1000;
+        updateBatteryState();
+    }
+    if(_nextConfigUpdateTs == 0 || ts > _nextConfigUpdateTs || (queryCommands & QUERY_COMMAND_CONFIG) > 0)
+    {
+        Log->println("Updating Lock config based on timer or query");
+        _nextConfigUpdateTs = ts + _intervalConfig * 1000;
+        updateConfig();
+        if(_isDebugging)
+        {
+            //updateDebug();
+        }
+    }
+    if(_waitAuthLogUpdateTs != 0 && ts > _waitAuthLogUpdateTs)
+    {
+        _waitAuthLogUpdateTs = 0;
+        updateAuthData(true);
+    }
+    if(_waitKeypadUpdateTs != 0 && ts > _waitKeypadUpdateTs)
+    {
+        _waitKeypadUpdateTs = 0;
+        updateKeypad(true);
+    }
+    if(_waitTimeControlUpdateTs != 0 && ts > _waitTimeControlUpdateTs)
+    {
+        _waitTimeControlUpdateTs = 0;
+        updateTimeControl(true);
+    }
+    if(_waitAuthUpdateTs != 0 && ts > _waitAuthUpdateTs)
+    {
+        _waitAuthUpdateTs = 0;
+        updateAuth(true);
+    }
+    if(_hassEnabled && _nukiConfigValid && _nukiAdvancedConfigValid && !_hassSetupCompleted)
+    {
+        _network->setupHASS(1, _nukiConfig.nukiId, (char*)_nukiConfig.name, _firmwareVersion.c_str(), _hardwareVersion.c_str(), hasDoorSensor(), hasKeypad());
+        _hassSetupCompleted = true;
+    }
+    if(_rssiPublishInterval > 0 && (_nextRssiTs == 0 || ts > _nextRssiTs))
+    {
+        _nextRssiTs = ts + _rssiPublishInterval;
+
+        int rssi = _nukiLock.getRssi();
+        if(rssi != _lastRssi)
+        {
+            _network->publishRssi(rssi);
+            _lastRssi = rssi;
+        }
+    }
+    if(hasKeypad() && _keypadEnabled && (_nextKeypadUpdateTs == 0 || ts > _nextKeypadUpdateTs || (queryCommands & QUERY_COMMAND_KEYPAD) > 0))
+    {
+        Log->println("Updating Lock keypad based on timer or query");
+        _nextKeypadUpdateTs = ts + _intervalKeypad * 1000;
+        updateKeypad(false);
+    }
+    if(_preferences->getBool(preference_update_time, false) && ts > (120 * 1000) && ts > _nextTimeUpdateTs)
+    {
+        _nextTimeUpdateTs = ts + (12 * 60 * 60 * 1000);
+        updateTime();
+    }
+}
+
+void NukiWrapper::update(bool reboot)
+{
+    wdt_hal_context_t rtc_wdt_ctx = RWDT_HAL_CONTEXT_DEFAULT();
+    wdt_hal_write_protect_disable(&rtc_wdt_ctx);
+    wdt_hal_feed(&rtc_wdt_ctx);
+    wdt_hal_write_protect_enable(&rtc_wdt_ctx);
+
+    _paired = checkPaired();
+    if (!_paired) return;
+
+    int64_t ts = espMillis();
+    uint8_t queryCommands = _network->queryCommands();
+
+    checkRestartByBeacon(ts);
+    _nukiLock.updateConnectionState();
+    checkLockAction(ts);
+    checkDoorSensorOverride();
+    checkLockStateUpdate(ts, queryCommands);
+
     if(_network->mqttConnectionState() == 2)
     {
-        if(!_statusUpdated)
-        {
-            if(_nextBatteryReportTs == 0 || ts > _nextBatteryReportTs || (queryCommands & QUERY_COMMAND_BATTERY) > 0)
-            {
-                Log->println("Updating Lock battery state based on timer or query");
-                _nextBatteryReportTs = ts + _intervalBattery * 1000;
-                updateBatteryState();
-            }
-            if(_nextConfigUpdateTs == 0 || ts > _nextConfigUpdateTs || (queryCommands & QUERY_COMMAND_CONFIG) > 0)
-            {
-                Log->println("Updating Lock config based on timer or query");
-                _nextConfigUpdateTs = ts + _intervalConfig * 1000;
-                updateConfig();
-                if(_isDebugging)
-                {
-                    //updateDebug();
-                }
-            }
-            if(_waitAuthLogUpdateTs != 0 && ts > _waitAuthLogUpdateTs)
-            {
-                _waitAuthLogUpdateTs = 0;
-                updateAuthData(true);
-            }
-            if(_waitKeypadUpdateTs != 0 && ts > _waitKeypadUpdateTs)
-            {
-                _waitKeypadUpdateTs = 0;
-                updateKeypad(true);
-            }
-            if(_waitTimeControlUpdateTs != 0 && ts > _waitTimeControlUpdateTs)
-            {
-                _waitTimeControlUpdateTs = 0;
-                updateTimeControl(true);
-            }
-            if(_waitAuthUpdateTs != 0 && ts > _waitAuthUpdateTs)
-            {
-                _waitAuthUpdateTs = 0;
-                updateAuth(true);
-            }
-            if(_hassEnabled && _nukiConfigValid && _nukiAdvancedConfigValid && !_hassSetupCompleted)
-            {
-                _network->setupHASS(1, _nukiConfig.nukiId, (char*)_nukiConfig.name, _firmwareVersion.c_str(), _hardwareVersion.c_str(), hasDoorSensor(), hasKeypad());
-                _hassSetupCompleted = true;
-            }
-            if(_rssiPublishInterval > 0 && (_nextRssiTs == 0 || ts > _nextRssiTs))
-            {
-                _nextRssiTs = ts + _rssiPublishInterval;
-
-                int rssi = _nukiLock.getRssi();
-                if(rssi != _lastRssi)
-                {
-                    _network->publishRssi(rssi);
-                    _lastRssi = rssi;
-                }
-            }
-            if(hasKeypad() && _keypadEnabled && (_nextKeypadUpdateTs == 0 || ts > _nextKeypadUpdateTs || (queryCommands & QUERY_COMMAND_KEYPAD) > 0))
-            {
-                Log->println("Updating Lock keypad based on timer or query");
-                _nextKeypadUpdateTs = ts + _intervalKeypad * 1000;
-                updateKeypad(false);
-            }
-            if(_preferences->getBool(preference_update_time, false) && ts > (120 * 1000) && ts > _nextTimeUpdateTs)
-            {
-                _nextTimeUpdateTs = ts + (12 * 60 * 60 * 1000);
-                updateTime();
-            }
-        }
+        checkQueries(ts, queryCommands);
         if(_clearAuthData)
         {
             Log->println("Clearing Lock auth data");
@@ -454,8 +487,12 @@ void NukiWrapper::update(bool reboot)
         if(reboot && isPinValid())
         {
             Nuki::CmdResult cmdResult = _nukiLock.requestReboot();
+            Log->print("Lock reboot was ");
+            Log->println(cmdResult == Nuki::CmdResult::Success ? "successful" : "unsuccessful");
         }
     }
+
+    checkGpioAction();
 
     memcpy(&_lastKeyTurnerState, &_keyTurnerState, sizeof(NukiLock::KeyTurnerState));
 }
@@ -563,10 +600,8 @@ bool NukiWrapper::updateKeyTurnerState()
         _network->publishKeyTurnerState(_keyTurnerState, _lastKeyTurnerState);
         return false;
     }
-    else if (!_hasConnected)
-    {
-        _hasConnected = true;
-    }
+
+    _hasConnected = true;
 
     _retryLockstateCount = 0;
 
@@ -605,9 +640,12 @@ bool NukiWrapper::updateKeyTurnerState()
         }
     }
     _network->publishKeyTurnerState(_keyTurnerState, _lastKeyTurnerState);
+    _gpio->setPinOutput(_pinsHighWhenDoorOpen, _keyTurnerState.doorSensorState == NukiLock::DoorSensorState::DoorOpened ? HIGH : LOW);
+    _gpio->setPinOutput(_pinsHighWhenDoorClosed, _keyTurnerState.doorSensorState == NukiLock::DoorSensorState::DoorClosed ? HIGH : LOW);
 
     char lockStateStr[20];
     lockstateToString(lockState, lockStateStr);
+    _gpio->setStatusDisplayLockStatus(lockStateStr);
     Log->println(lockStateStr);
 
     postponeBleWatchdog();
@@ -798,11 +836,7 @@ void NukiWrapper::updateDebug()
     count = 0;
     while (count < 5)
     {
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
+        espDelayAck(1000);
         count++;
     }
 
@@ -819,16 +853,7 @@ void NukiWrapper::updateDebug()
     Log->print("Result: ");
     Log->println(result);
 
-    count = 0;
-    while (count < 15)
-    {
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
-        count++;
-    }
+    espDelayAck(15000);
 
     std::list<NukiLock::InternalLogEntry> internalLogEntries;
     _nukiLock.getInternalLogEntries(&internalLogEntries);
@@ -843,16 +868,7 @@ void NukiWrapper::updateDebug()
     Log->print("Result: ");
     Log->println(result);
 
-    count = 0;
-    while (count < 20)
-    {
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
-        count++;
-    }
+    espDelayAck(20000);
 
     std::list<NukiLock::WifiScanEntry> wifiScanEntries;
     _nukiLock.getWifiScanEntries(&wifiScanEntries);
@@ -921,11 +937,7 @@ void NukiWrapper::updateAuthData(bool retrieved)
         if(result == Nuki::CmdResult::Success)
         {
             _waitAuthLogUpdateTs = espMillis() + 5000;
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(100 / portTICK_PERIOD_MS);
+            espDelayAck(100);
 
             std::list<NukiLock::LogEntry> log;
             _nukiLock.getLogEntries(&log);
@@ -2308,12 +2320,17 @@ void NukiWrapper::onAuthCommandReceivedCallback(const char *value)
 
 void NukiWrapper::gpioActionCallback(const GpioAction &action, const int& pin)
 {
-    nukiInst->onGpioActionReceived(action, pin);
+    nukiInst->onGpioActionReceived(action);
 }
 
-void NukiWrapper::onGpioActionReceived(const GpioAction &action, const int &pin)
+void NukiWrapper::onGpioActionReceived(const GpioAction &action)
 {
-    switch(action)
+    gpioAction = action;
+}
+
+void NukiWrapper::checkGpioAction()
+{
+    switch(gpioAction)
     {
     case GpioAction::Lock:
         if(!_nukiOfficial->getOffConnected())
@@ -2375,7 +2392,15 @@ void NukiWrapper::onGpioActionReceived(const GpioAction &action, const int &pin)
             _network->publishOffAction(5);
         }
         break;
+    case GpioAction::DoorSensorOpen:
+        _requestDoorSensorOverride = DoorSensorOverride::DoorOpen;
+        break;
+    case GpioAction::DoorSensorClosed:
+        _requestDoorSensorOverride = DoorSensorOverride::DoorClosed;
+        break;
     }
+
+    gpioAction = GpioAction::None;
 }
 
 void NukiWrapper::onKeypadCommandReceived(const char *command, const uint &id, const String &name, const String &code, const int& enabled)
@@ -2922,11 +2947,7 @@ void NukiWrapper::onKeypadJsonCommandReceived(const char *value)
 
                         if(resultKp == Nuki::CmdResult::Success)
                         {
-                            if (esp_task_wdt_status(NULL) == ESP_OK)
-                            {
-                                esp_task_wdt_reset();
-                            }
-                            vTaskDelay(5000 / portTICK_PERIOD_MS);
+                            espDelayAck(5000);
                             std::list<NukiLock::KeypadEntry> entries;
                             _nukiLock.getKeypadEntries(&entries);
 
@@ -3293,11 +3314,7 @@ void NukiWrapper::onTimeControlCommandReceived(const char *value)
 
                     if(resultTc == Nuki::CmdResult::Success)
                     {
-                        if (esp_task_wdt_status(NULL) == ESP_OK)
-                        {
-                            esp_task_wdt_reset();
-                        }
-                        vTaskDelay(5000 / portTICK_PERIOD_MS);
+                        espDelayAck(5000);
                         std::list<NukiLock::TimeControlEntry> timeControlEntries;
                         _nukiLock.getTimeControlEntries(&timeControlEntries);
 
@@ -3513,11 +3530,7 @@ void NukiWrapper::onAuthCommandReceived(const char *value)
                 if(idExists)
                 {
                     result = _nukiLock.deleteAuthorizationEntry(authId);
-                    if (esp_task_wdt_status(NULL) == ESP_OK)
-                    {
-                        esp_task_wdt_reset();
-                    }
-                    vTaskDelay(250 / portTICK_PERIOD_MS);
+                    espDelayAck(250);
                     Log->print("Delete authorization: ");
                     Log->println((int)result);
                 }
@@ -3737,11 +3750,7 @@ void NukiWrapper::onAuthCommandReceived(const char *value)
                     }
 
                     result = _nukiLock.addAuthorizationEntry(entry);
-                    if (esp_task_wdt_status(NULL) == ESP_OK)
-                    {
-                        esp_task_wdt_reset();
-                    }
-                    vTaskDelay(250 / portTICK_PERIOD_MS);
+                    espDelayAck(250);
                     Log->print("Add authorization: ");
                     Log->println((int)result);
                 }
@@ -3764,11 +3773,7 @@ void NukiWrapper::onAuthCommandReceived(const char *value)
 
                     if(resultAuth == Nuki::CmdResult::Success)
                     {
-                        if (esp_task_wdt_status(NULL) == ESP_OK)
-                        {
-                            esp_task_wdt_reset();
-                        }
-                        vTaskDelay(5000 / portTICK_PERIOD_MS);
+                        espDelayAck(5000);
                         std::list<NukiLock::AuthorizationEntry> entries;
                         _nukiLock.getAuthorizationEntries(&entries);
 
@@ -3911,11 +3916,7 @@ void NukiWrapper::onAuthCommandReceived(const char *value)
                     }
 
                     result = _nukiLock.updateAuthorizationEntry(entry);
-                    if (esp_task_wdt_status(NULL) == ESP_OK)
-                    {
-                        esp_task_wdt_reset();
-                    }
-                    vTaskDelay(250 / portTICK_PERIOD_MS);
+                    espDelay(250);
                     Log->print("Update authorization: ");
                     Log->println((int)result);
                 }
@@ -4074,10 +4075,6 @@ void NukiWrapper::updateGpioOutputs()
     _gpio->setWs2812TriggerState(Ws2812Trigger::LockUnlocked, !locked);
     _gpio->setWs2812TriggerState(Ws2812Trigger::LockMotorBlocked, motorBlocked);
 
-    char lockStateStr[20];
-    lockstateToString(lockState, lockStateStr);
-    _gpio->setStatusDisplayLockStatus(lockStateStr);
-
     for(const auto& entry : pinConfiguration)
     {
         switch(entry.role)
@@ -4126,4 +4123,15 @@ void NukiWrapper::updateTime()
     {
         return _nukiLock.updateTime(nukiTime);
     });
+    if (cmdResult== Nuki::CmdResult::Success)
+    {
+        Log->println("Nuki lock time updated.");
+    }
+    else
+    {
+        char resultStr[15] = {0};
+        NukiLock::cmdResultToString(cmdResult, resultStr);
+        Log->print("Failed to update Nuki lock time. Command result: ");
+        Log->println(resultStr);
+    }
 }

@@ -84,31 +84,31 @@ WebCfgServer::WebCfgServer(NukiNetwork* network, Preferences* preferences, bool 
     _bypassGPIOHigh = _importExport->getBypassGPIOHigh();
     _bypassGPIOLow = _importExport->getBypassGPIOLow();
 
+    _sessionProvider = new WebSessionProvider(_preferences, _importExport);
+
     if(str.length() > 0)
     {
         memset(&_credUser, 0, sizeof(_credUser));
         memset(&_credPassword, 0, sizeof(_credPassword));
 
-        const char *user = str.c_str();
-        memcpy(&_credUser, user, str.length());
+        memcpy(&_credUser, str.c_str(), str.length());
 
         str = _preferences->getString(preference_cred_password, "");
-        const char *pass = str.c_str();
-        memcpy(&_credPassword, pass, str.length());
+        memcpy(&_credPassword, str.c_str(), str.length());
 
         if (_preferences->getInt(preference_http_auth_type, 0) == 2)
         {
-            loadSessions();
+            _sessionProvider->loadSessions();
         }
 
         if (_duoEnabled)
         {
-            loadSessions(1);
+            _sessionProvider->loadSessions(1);
         }
 
         if (_importExport->getTOTPEnabled())
         {
-            loadSessions(2);
+            _sessionProvider->loadSessions(2);
         }
     }
     _confirmCode = generateConfirmCode();
@@ -140,7 +140,7 @@ bool WebCfgServer::isAuthenticated(PsychicRequest *request, int type)
     {
         String cookie = request->getCookie(cookieKey.c_str());
 
-        if ((type == 0 && _httpSessions[cookie].is<JsonVariant>()) || (type == 1 && _importExport->_duoSessions[cookie].is<JsonVariant>()) || (type == 2 && _importExport->_totpSessions[cookie].is<JsonVariant>()) || (type == 3 && _importExport->_bypassSessions[cookie].is<JsonVariant>()))
+        if ((type == 0 && _sessionProvider->httpSessions()[cookie].is<JsonVariant>()) || (type == 1 && _importExport->_duoSessions[cookie].is<JsonVariant>()) || (type == 2 && _importExport->_totpSessions[cookie].is<JsonVariant>()) || (type == 3 && _importExport->_bypassSessions[cookie].is<JsonVariant>()))
         {
             struct timeval time;
             gettimeofday(&time, NULL);
@@ -151,7 +151,7 @@ bool WebCfgServer::isAuthenticated(PsychicRequest *request, int type)
                 time_us = (int64_t)time.tv_sec * 1000000L + (int64_t)time.tv_usec;
             }
 
-            if ((type == 0 && _httpSessions[cookie].as<signed long long>() > time_us) || (type == 1 && _importExport->_duoSessions[cookie].as<signed long long>() > time_us) || (type == 2 && _importExport->_totpSessions[cookie].as<signed long long>() > time_us) || (type == 3 && _importExport->_bypassSessions[cookie].as<signed long long>() > time_us))
+            if ((type == 0 && _sessionProvider->httpSessions()[cookie].as<signed long long>() > time_us) || (type == 1 && _importExport->_duoSessions[cookie].as<signed long long>() > time_us) || (type == 2 && _importExport->_totpSessions[cookie].as<signed long long>() > time_us) || (type == 3 && _importExport->_bypassSessions[cookie].as<signed long long>() > time_us))
             {
                 return true;
             }
@@ -180,8 +180,8 @@ esp_err_t WebCfgServer::logoutSession(PsychicRequest *request, PsychicResponse* 
     if (request->hasCookie("sessionId"))
     {
         String cookie = request->getCookie("sessionId");
-        _httpSessions.remove(cookie);
-        saveSessions();
+        _sessionProvider->httpSessions().remove(cookie);
+        _sessionProvider->saveSessions();
     }
     else
     {
@@ -203,7 +203,7 @@ esp_err_t WebCfgServer::logoutSession(PsychicRequest *request, PsychicResponse* 
         {
             String cookie2 = request->getCookie("duoId");
             _importExport->_duoSessions.remove(cookie2);
-            saveSessions(1);
+            _sessionProvider->saveSessions(1);
         }
         else
         {
@@ -226,7 +226,7 @@ esp_err_t WebCfgServer::logoutSession(PsychicRequest *request, PsychicResponse* 
         {
             String cookie2 = request->getCookie("totpId");
             _importExport->_totpSessions.remove(cookie2);
-            saveSessions(2);
+            _sessionProvider->saveSessions(2);
         }
         else
         {
@@ -253,118 +253,6 @@ esp_err_t WebCfgServer::logoutSession(PsychicRequest *request, PsychicResponse* 
     }
 
     return buildConfirmHtml(request, resp, "Logging out", 3, true);
-}
-
-void WebCfgServer::saveSessions(int type)
-{
-    if(_preferences->getBool(preference_update_time, false))
-    {
-        if (!SPIFFS.begin(true))
-        {
-            Log->println("SPIFFS Mount Failed");
-        }
-        else
-        {
-            File file;
-
-            if (type == 0)
-            {
-                file = SPIFFS.open("/sessions.json", "w");
-                serializeJson(_httpSessions, file);
-            }
-            else if (type == 1)
-            {
-                file = SPIFFS.open("/duosessions.json", "w");
-                serializeJson(_importExport->_duoSessions, file);
-            }
-            else if (type == 2)
-            {
-                file = SPIFFS.open("/totpsessions.json", "w");
-                serializeJson(_importExport->_totpSessions, file);
-            }
-            file.close();
-        }
-    }
-}
-
-void WebCfgServer::loadSessions(int type)
-{
-    if(_preferences->getBool(preference_update_time, false))
-    {
-        if (!SPIFFS.begin(true))
-        {
-            Log->println("SPIFFS Mount Failed");
-        }
-        else
-        {
-            File file;
-
-            if (type == 0)
-            {
-                file = SPIFFS.open("/sessions.json", "r");
-
-                if (!file || file.isDirectory())
-                {
-                    Log->println("sessions.json not found");
-                }
-                else
-                {
-                    deserializeJson(_httpSessions, file);
-                }
-            }
-            else if (type == 1)
-            {
-                file = SPIFFS.open("/duosessions.json", "r");
-
-                if (!file || file.isDirectory())
-                {
-                    Log->println("duosessions.json not found");
-                }
-                else
-                {
-                    deserializeJson(_importExport->_duoSessions, file);
-                }
-            }
-            else if (type == 2)
-            {
-                file = SPIFFS.open("/totpsessions.json", "r");
-
-                if (!file || file.isDirectory())
-                {
-                    Log->println("totpsessions.json not found");
-                }
-                else
-                {
-                    deserializeJson(_importExport->_totpSessions, file);
-                }
-            }
-            file.close();
-        }
-    }
-}
-
-void WebCfgServer::clearSessions()
-{
-    if (!SPIFFS.begin(true))
-    {
-        Log->println("SPIFFS Mount Failed");
-    }
-    else
-    {
-        _httpSessions.clear();
-        _importExport->_duoSessions.clear();
-        _importExport->_totpSessions.clear();
-        File file;
-        file = SPIFFS.open("/sessions.json", "w");
-        serializeJson(_httpSessions, file);
-        file.close();
-        file = SPIFFS.open("/duosessions.json", "w");
-        serializeJson(_importExport->_duoSessions, file);
-        file.close();
-        file = SPIFFS.open("/totpsessions.json", "w");
-        serializeJson(_importExport->_totpSessions, file);
-        file.close();
-    }
 }
 
 int WebCfgServer::doAuthentication(PsychicRequest *request)
@@ -1273,14 +1161,12 @@ void WebCfgServer::initialize()
                     resp->addHeader("Cache-Control", "no-cache");
                     return resp->redirect("/");
                 }
-                else
-                {
-                    resp->setCode(302);
-                    resp->addHeader("Cache-Control", "no-cache");
-                    return resp->redirect("/get?page=login");
-                }
+
+                resp->setCode(302);
+                resp->addHeader("Cache-Control", "no-cache");
+                return resp->redirect("/get?page=login");
             }
-            else if (value == "totp")
+            if (value == "totp")
             {
                 bool loggedIn = processTOTP(request, resp);
                 if (loggedIn)
@@ -1289,14 +1175,12 @@ void WebCfgServer::initialize()
                     resp->addHeader("Cache-Control", "no-cache");
                     return resp->redirect("/");
                 }
-                else
-                {
-                    resp->setCode(302);
-                    resp->addHeader("Cache-Control", "no-cache");
-                    return resp->redirect("/get?page=totp");
-                }
+
+                resp->setCode(302);
+                resp->addHeader("Cache-Control", "no-cache");
+                return resp->redirect("/get?page=totp");
             }
-            else if (value == "bypass")
+            if (value == "bypass")
             {
                 bool loggedIn = processBypass(request, resp);
                 if (loggedIn)
@@ -1306,15 +1190,13 @@ void WebCfgServer::initialize()
                     _newBypass = true;
                     return resp->redirect("/get?page=newbypass");
                 }
-                else
-                {
-                    resp->setCode(302);
-                    resp->addHeader("Cache-Control", "no-cache");
-                    return resp->redirect("/");
-                }
+
+                resp->setCode(302);
+                resp->addHeader("Cache-Control", "no-cache");
+                return resp->redirect("/");
             }
 #ifndef NUKI_HUB_UPDATER
-            else if (value == "savecfg")
+            if (value == "savecfg")
             {
                 String message = "";
                 bool restart = processArgs(request, resp, message);
@@ -1322,16 +1204,15 @@ void WebCfgServer::initialize()
                 {
                     return buildConfirmHtml(request, resp, message, 3, true, "/get?page=mqttconfig");
                 }
-                else if(request->hasParam("httpssl"))
+                if(request->hasParam("httpssl"))
                 {
                     return buildConfirmHtml(request, resp, message, 3, true, "/get?page=ntwconfig");
                 }
-                else
-                {
-                    return buildConfirmHtml(request, resp, message, 3, true);
-                }
+
+                return buildConfirmHtml(request, resp, message, 3, true);
             }
-            else if (value == "savegpiocfg")
+
+            if (value == "savegpiocfg")
             {
                 processGpioArgs(request, resp);
                 esp_err_t res = buildConfirmHtml(request, resp, "Saving GPIO configuration. Restarting.", 3, true);
@@ -1340,19 +1221,19 @@ void WebCfgServer::initialize()
                 restartEsp(RestartReason::GpioConfigurationUpdated);
                 return res;
             }
-            else if (value == "unpairlock")
+            if (value == "unpairlock")
             {
                 return processUnpair(request, resp, false);
             }
-            else if (value == "unpairopener")
+            if (value == "unpairopener")
             {
                 return processUnpair(request, resp, true);
             }
-            else if (value == "factoryreset")
+            if (value == "factoryreset")
             {
                 return processFactoryReset(request, resp);
             }
-            else if (value == "import")
+            if (value == "import")
             {
                 String message = "";
                 bool restart = processImport(request, resp, message);
@@ -1369,10 +1250,8 @@ void WebCfgServer::initialize()
                     }
                     return res;
                 }
-                else
-                {
-                    return buildConfirmHtml(request, resp, message, 3, true);
-                }
+
+                return buildConfirmHtml(request, resp, message, 3, true);
             }
 #endif
             else
@@ -1388,10 +1267,8 @@ void WebCfgServer::initialize()
 #endif
 #ifndef CONFIG_IDF_TARGET_ESP32H2
                 }
-                else
-                {
-                    return buildWifiConnectHtml(request, resp);
-                }
+
+                return buildWifiConnectHtml(request, resp);
 #endif
             }
         });
@@ -1654,75 +1531,64 @@ esp_err_t WebCfgServer::buildWifiConnectHtml(PsychicRequest *request, PsychicRes
 bool WebCfgServer::processWiFi(PsychicRequest *request, PsychicResponse* resp, String& message)
 {
     bool res = false;
-    int params = request->params();
+
     String ssid;
     String pass;
 
-    for(int index = 0; index < params; index++)
+    if(request->hasParam("WIFISSID"))
     {
-        const PsychicWebParameter* p = request->getParam(index);
-        String key = p->name();
-        String value = p->value();
-
-
-        if(index < params -1)
+        ssid = request->getParam("WIFISSID")->value();
+    }
+    if(request->hasParam("WIFIPASS"))
+    {
+        pass = request->getParam("WIFIPASS")->value();
+    }
+    if(request->hasParam("DHCPENA"))
+    {
+        String dhcpEna = request->getParam("DHCPENA")->value();
+        if(_preferences->getBool(preference_ip_dhcp_enabled, true) != (dhcpEna == "1"))
         {
-            const PsychicWebParameter* next = request->getParam(index+1);
-            if(key == next->name())
-            {
-                continue;
-            }
+            _preferences->putBool(preference_ip_dhcp_enabled, (dhcpEna == "1"));
         }
-
-        if(key == "WIFISSID")
+    }
+    else if(request->hasParam("IPADDR"))
+    {
+        String ipAddr = request->getParam("IPADDR")->value();
+        if(_preferences->getString(preference_ip_address, "") != ipAddr)
         {
-            ssid = value;
+            _preferences->putString(preference_ip_address, ipAddr);
         }
-        else if(key == "WIFIPASS")
+    }
+    else if(request->hasParam("IPSUB"))
+    {
+        String ipSub = request->getParam("IPSUB")->value();
+        if(_preferences->getString(preference_ip_subnet, "") != ipSub)
         {
-            pass = value;
+            _preferences->putString(preference_ip_subnet, ipSub);
         }
-        else if(key == "DHCPENA")
+    }
+    else if(request->hasParam("IPGTW"))
+    {
+        String ipGtw = request->getParam("IPGTW")->value();
+        if(_preferences->getString(preference_ip_gateway, "") != ipGtw)
         {
-            if(_preferences->getBool(preference_ip_dhcp_enabled, true) != (value == "1"))
-            {
-                _preferences->putBool(preference_ip_dhcp_enabled, (value == "1"));
-            }
+            _preferences->putString(preference_ip_gateway, ipGtw);
         }
-        else if(key == "IPADDR")
+    }
+    else if(request->hasParam("DNSSRV"))
+    {
+        String dnsSrv = request->getParam("DNSSRV")->value();
+        if(_preferences->getString(preference_ip_dns_server, "") != dnsSrv)
         {
-            if(_preferences->getString(preference_ip_address, "") != value)
-            {
-                _preferences->putString(preference_ip_address, value);
-            }
+            _preferences->putString(preference_ip_dns_server, dnsSrv);
         }
-        else if(key == "IPSUB")
+    }
+    else if(request->hasParam("FINDBESTRSSI"))
+    {
+        String findBestRssi = request->getParam("FINDBESTRSSI")->value();
+        if(_preferences->getBool(preference_find_best_rssi, false) != (findBestRssi == "1"))
         {
-            if(_preferences->getString(preference_ip_subnet, "") != value)
-            {
-                _preferences->putString(preference_ip_subnet, value);
-            }
-        }
-        else if(key == "IPGTW")
-        {
-            if(_preferences->getString(preference_ip_gateway, "") != value)
-            {
-                _preferences->putString(preference_ip_gateway, value);
-            }
-        }
-        else if(key == "DNSSRV")
-        {
-            if(_preferences->getString(preference_ip_dns_server, "") != value)
-            {
-                _preferences->putString(preference_ip_dns_server, value);
-            }
-        }
-        else if(key == "FINDBESTRSSI")
-        {
-            if(_preferences->getBool(preference_find_best_rssi, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_find_best_rssi, (value == "1"));
-            }
+            _preferences->putBool(preference_find_best_rssi, (findBestRssi == "1"));
         }
     }
 
@@ -1746,11 +1612,7 @@ bool WebCfgServer::processWiFi(PsychicRequest *request, PsychicResponse* resp, S
         int loop = 0;
         while(!_network->isConnected() && loop < 150)
         {
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(100 / portTICK_PERIOD_MS);
+            espDelayAck(100);
             loop++;
         }
 
@@ -1828,7 +1690,7 @@ esp_err_t WebCfgServer::buildOtaHtml(PsychicRequest *request, PsychicResponse* r
 #ifndef NUKI_HUB_UPDATER
     bool manifestSuccess = false;
     JsonDocument doc;
-    
+
     if(_network->isInternetConnected())
     {
         NetworkClientSecure *clientOTAUpdate = new NetworkClientSecure;
@@ -2067,7 +1929,7 @@ void WebCfgServer::waitAndProcess(const bool blocking, const uint32_t duration)
         }
         else
         {
-            vTaskDelay(50 / portTICK_PERIOD_MS);
+            espDelayAck(50);
         }
     }
 }
@@ -2360,15 +2222,11 @@ esp_err_t WebCfgServer::buildTOTPHtml(PsychicRequest *request, PsychicResponse* 
             typeText = "Save";
             response.print((String)"<form action=\"" + request->uri() + "\" method=\"post\">");
         }
-        int params = request->params();
 
-        for(int index = 0; index < params; index++)
+        if (request->hasParam("totpkey"))
         {
-            const PsychicWebParameter* p = request->getParam(index);
-            if (p->name() != "totpkey")
-            {
-                response.print((String)"<input type=\"hidden\" name=\"" + p->name() + "\" value='" + p->value() + "' />");
-            }
+            const PsychicWebParameter* p = request->getParam("totpkey");
+            response.print((String)"<input type=\"hidden\" name=\"" + p->name() + "\" value='" + p->value() + "' />");
         }
     }
 
@@ -2538,15 +2396,12 @@ esp_err_t WebCfgServer::buildDuoHtml(PsychicRequest *request, PsychicResponse* r
         if (type > 1)
         {
             response.print((String)"<form id=\"frmrepost\" action=\"" + request->uri() + "\" method=\"post\">");
-            int params = request->params();
 
-            for(int index = 0; index < params; index++)
+            if (request->hasParam("submit"))
             {
-                const PsychicWebParameter* p = request->getParam(index);
-                if (p->name() != "submit")
-                {
-                    response.print((String)"<input type=\"hidden\" name=\"" + p->name() + "\" value='" + p->value() + "' />");
-                }
+                const PsychicWebParameter* p = request->getParam("submit");
+
+                response.print((String)"<input type=\"hidden\" name=\"" + p->name() + "\" value='" + p->value() + "' />");
             }
             response.print("</form>");
         }
@@ -2592,8 +2447,8 @@ bool WebCfgServer::processLogin(PsychicRequest *request, PsychicResponse* resp)
                 struct timeval time;
                 gettimeofday(&time, NULL);
                 int64_t time_us = (int64_t)time.tv_sec * 1000000L + (int64_t)time.tv_usec;
-                _httpSessions[buffer] = time_us + (durationLength*1000000L);
-                saveSessions();
+                _sessionProvider->httpSessions()[buffer] = time_us + (durationLength*1000000L);
+                _sessionProvider->saveSessions();
 
                 _importExport->_sessionsOpts[request->client()->localIP().toString() + "totp"] = request->hasParam("totp");
 
@@ -2688,7 +2543,7 @@ bool WebCfgServer::processTOTP(PsychicRequest *request, PsychicResponse* resp)
                 gettimeofday(&time, NULL);
                 int64_t time_us = (int64_t)time.tv_sec * 1000000L + (int64_t)time.tv_usec;
                 _importExport->_totpSessions[buffer] = time_us + (durationLength*1000000L);
-                saveSessions(2);
+                _sessionProvider->saveSessions(2);
                 return true;
             }
         }
@@ -2815,2076 +2670,2033 @@ bool WebCfgServer::processArgs(PsychicRequest *request, PsychicResponse* resp, S
     uint32_t advancedLockConfigAclPrefs[26] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     uint32_t advancedOpenerConfigAclPrefs[22] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
-    int params = request->params();
-
     String pass1 = "";
     String pass2 = "";
 
-    for(int index = 0; index < params; index++)
+    String value;
+
+    if(request->hasParam("MQTTSERVER"))
     {
-        const PsychicWebParameter* p = request->getParam(index);
-        String key = p->name();
-        String value = p->value();
-
-        if(index < params -1)
+        value = request->getParam("MQTTSERVER")->value();
+        if(_preferences->getString(preference_mqtt_broker, "") != value)
         {
-            const PsychicWebParameter* next = request->getParam(index+1);
-            if(key == next->name())
-            {
-                continue;
-            }
+            _preferences->putString(preference_mqtt_broker, value);
+
+            restartServicesReconnect = true;
         }
-
-        if(key == "MQTTSERVER")
+    }
+    if(request->hasParam("MQTTPORT"))
+    {
+        value = request->getParam("MQTTPORT")->value();
+        if(_preferences->getInt(preference_mqtt_broker_port, 0) !=  value.toInt())
         {
-            if(_preferences->getString(preference_mqtt_broker, "") != value)
+            _preferences->putInt(preference_mqtt_broker_port,  value.toInt());
+
+            restartServicesReconnect = true;
+        }
+    }
+    if(request->hasParam("MQTTUSER"))
+    {
+        value = request->getParam("MQTTUSER")->value();
+        if(value == "#")
+        {
+            clearMqttCredentials = true;
+        }
+        else
+        {
+            if(_preferences->getString(preference_mqtt_user, "") != value)
             {
-                _preferences->putString(preference_mqtt_broker, value);
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putString(preference_mqtt_user, value);
+
                 restartServicesReconnect = true;
             }
         }
-        else if(key == "MQTTPORT")
+    }
+    if(request->hasParam("MQTTPASS"))
+    {
+        value = request->getParam("MQTTPASS")->value();
+        if(value != "*")
         {
-            if(_preferences->getInt(preference_mqtt_broker_port, 0) !=  value.toInt())
+            if(_preferences->getString(preference_mqtt_password, "") != value)
             {
-                _preferences->putInt(preference_mqtt_broker_port,  value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putString(preference_mqtt_password, value);
                 restartServicesReconnect = true;
             }
         }
-        else if(key == "MQTTUSER")
+    }
+    if(request->hasParam("MQTTPATH"))
+    {
+        value = request->getParam("MQTTPATH")->value();
+        if(_preferences->getString(preference_mqtt_lock_path, "") != value)
         {
-            if(value == "#")
-            {
-                clearMqttCredentials = true;
-            }
-            else
-            {
-                if(_preferences->getString(preference_mqtt_user, "") != value)
-                {
-                    _preferences->putString(preference_mqtt_user, value);
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesReconnect = true;
-                }
-            }
+            _preferences->putString(preference_mqtt_lock_path, value);
+
+            restartServicesReconnect = true;
         }
-        else if(key == "MQTTPASS")
+    }
+    if(request->hasParam("MQTTCA"))
+    {
+        value = request->getParam("MQTTCA")->value();
+        if (!SPIFFS.begin(true))
+        {
+            Log->println("SPIFFS Mount Failed");
+        }
+        else
         {
             if(value != "*")
             {
-                if(_preferences->getString(preference_mqtt_password, "") != value)
+                if(value != "")
                 {
-                    _preferences->putString(preference_mqtt_password, value);
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesReconnect = true;
+                    File file = SPIFFS.open("/mqtt_ssl.ca", FILE_WRITE);
+                    if (!file)
+                    {
+                        Log->println("Failed to open /mqtt_ssl.ca for writing");
+                    }
+                    else
+                    {
+                        if (!file.print(value))
+                        {
+                            Log->println("Failed to write /mqtt_ssl.ca");
+                        }
+                        file.close();
+                    }
                 }
-            }
-        }
-        else if(key == "MQTTPATH")
-        {
-            if(_preferences->getString(preference_mqtt_lock_path, "") != value)
-            {
-                _preferences->putString(preference_mqtt_lock_path, value);
-                Log->print("Setting changed: ");
-                Log->println(key);
+                else
+                {
+                    if (!SPIFFS.remove("/mqtt_ssl.ca"))
+                    {
+                        Log->println("Failed to delete /mqtt_ssl.ca");
+                    }
+                }
                 restartServicesReconnect = true;
             }
         }
-        else if(key == "MQTTCA")
+    }
+    if(request->hasParam("MQTTCRT"))
+    {
+        value = request->getParam("MQTTCRT")->value();
+        if (!SPIFFS.begin(true))
         {
-            if (!SPIFFS.begin(true))
+            Log->println("SPIFFS Mount Failed");
+        }
+        else
+        {
+            if(value != "*")
             {
-                Log->println("SPIFFS Mount Failed");
-            }
-            else
-            {
-                if(value != "*")
+                if(value != "")
                 {
-                    if(value != "")
+                    File file = SPIFFS.open("/mqtt_ssl.crt", FILE_WRITE);
+                    if (!file)
                     {
-                        File file = SPIFFS.open("/mqtt_ssl.ca", FILE_WRITE);
-                        if (!file)
-                        {
-                            Log->println("Failed to open /mqtt_ssl.ca for writing");
-                        }
-                        else
-                        {
-                            if (!file.print(value))
-                            {
-                                Log->println("Failed to write /mqtt_ssl.ca");
-                            }
-                            file.close();
-                        }
+                        Log->println("Failed to open /mqtt_ssl.crt for writing");
                     }
                     else
                     {
-                        if (!SPIFFS.remove("/mqtt_ssl.ca"))
+                        if (!file.print(value))
                         {
-                            Log->println("Failed to delete /mqtt_ssl.ca");
+                            Log->println("Failed to write /mqtt_ssl.crt");
                         }
+                        file.close();
                     }
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesReconnect = true;
                 }
+                else
+                {
+                    if (!SPIFFS.remove("/mqtt_ssl.crt"))
+                    {
+                        Log->println("Failed to delete /mqtt_ssl.crt");
+                    }
+                }
+                restartServicesReconnect = true;
             }
         }
-        else if(key == "MQTTCRT")
+    }
+    if(request->hasParam("MQTTKEY"))
+    {
+        value = request->getParam("MQTTKEY")->value();
+        if (!SPIFFS.begin(true))
         {
-            if (!SPIFFS.begin(true))
+            Log->println("SPIFFS Mount Failed");
+        }
+        else
+        {
+            if(value != "*")
             {
-                Log->println("SPIFFS Mount Failed");
-            }
-            else
-            {
-                if(value != "*")
+                if(value != "")
                 {
-                    if(value != "")
+                    File file = SPIFFS.open("/mqtt_ssl.key", FILE_WRITE);
+                    if (!file)
                     {
-                        File file = SPIFFS.open("/mqtt_ssl.crt", FILE_WRITE);
-                        if (!file)
-                        {
-                            Log->println("Failed to open /mqtt_ssl.crt for writing");
-                        }
-                        else
-                        {
-                            if (!file.print(value))
-                            {
-                                Log->println("Failed to write /mqtt_ssl.crt");
-                            }
-                            file.close();
-                        }
+                        Log->println("Failed to open /mqtt_ssl.key for writing");
                     }
                     else
                     {
-                        if (!SPIFFS.remove("/mqtt_ssl.crt"))
+                        if (!file.print(value))
                         {
-                            Log->println("Failed to delete /mqtt_ssl.crt");
+                            Log->println("Failed to write /mqtt_ssl.key");
                         }
+                        file.close();
                     }
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesReconnect = true;
                 }
+                else
+                {
+                    if (!SPIFFS.remove("/mqtt_ssl.key"))
+                    {
+                        Log->println("Failed to delete /mqtt_ssl.key");
+                    }
+                }
+                restartServicesReconnect = true;
             }
         }
-        else if(key == "MQTTKEY")
+    }
+    if(request->hasParam("HTTPCRT") && nuki_hub_https_server_enabled)
+    {
+        value = request->getParam("HTTPCRT")->value();
+        if (!SPIFFS.begin(true))
         {
-            if (!SPIFFS.begin(true))
+            Log->println("SPIFFS Mount Failed");
+        }
+        else
+        {
+            if(value != "*")
             {
-                Log->println("SPIFFS Mount Failed");
-            }
-            else
-            {
-                if(value != "*")
+                if(value != "")
                 {
-                    if(value != "")
+                    File file = SPIFFS.open("/http_ssl.crt", FILE_WRITE);
+                    if (!file)
                     {
-                        File file = SPIFFS.open("/mqtt_ssl.key", FILE_WRITE);
-                        if (!file)
-                        {
-                            Log->println("Failed to open /mqtt_ssl.key for writing");
-                        }
-                        else
-                        {
-                            if (!file.print(value))
-                            {
-                                Log->println("Failed to write /mqtt_ssl.key");
-                            }
-                            file.close();
-                        }
+                        Log->println("Failed to open /http_ssl.crt for writing");
                     }
                     else
                     {
-                        if (!SPIFFS.remove("/mqtt_ssl.key"))
+                        if (!file.print(value))
                         {
-                            Log->println("Failed to delete /mqtt_ssl.key");
+                            Log->println("Failed to write /http_ssl.crt");
                         }
+                        file.close();
                     }
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesReconnect = true;
                 }
+                else
+                {
+                    if (!SPIFFS.remove("/http_ssl.crt"))
+                    {
+                        Log->println("Failed to delete /http_ssl.crt");
+                    }
+                }
+                restartServicesNoReconnect = true;
             }
         }
-        else if(key == "HTTPCRT" && nuki_hub_https_server_enabled)
+    }
+    if(request->hasParam("HTTPKEY") && nuki_hub_https_server_enabled)
+    {
+        value = request->getParam("HTTPKEY")->value();
+        if (!SPIFFS.begin(true))
         {
-            if (!SPIFFS.begin(true))
+            Log->println("SPIFFS Mount Failed");
+        }
+        else
+        {
+            if(value != "*")
             {
-                Log->println("SPIFFS Mount Failed");
-            }
-            else
-            {
-                if(value != "*")
+                if(value != "")
                 {
-                    if(value != "")
+                    File file = SPIFFS.open("/http_ssl.key", FILE_WRITE);
+                    if (!file)
                     {
-                        File file = SPIFFS.open("/http_ssl.crt", FILE_WRITE);
-                        if (!file)
-                        {
-                            Log->println("Failed to open /http_ssl.crt for writing");
-                        }
-                        else
-                        {
-                            if (!file.print(value))
-                            {
-                                Log->println("Failed to write /http_ssl.crt");
-                            }
-                            file.close();
-                        }
+                        Log->println("Failed to open /http_ssl.key for writing");
                     }
                     else
                     {
-                        if (!SPIFFS.remove("/http_ssl.crt"))
+                        if (!file.print(value))
                         {
-                            Log->println("Failed to delete /http_ssl.crt");
+                            Log->println("Failed to write /http_ssl.key");
                         }
+                        file.close();
                     }
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesNoReconnect = true;
                 }
-            }
-        }
-        else if(key == "HTTPKEY" && nuki_hub_https_server_enabled)
-        {
-            if (!SPIFFS.begin(true))
-            {
-                Log->println("SPIFFS Mount Failed");
-            }
-            else
-            {
-                if(value != "*")
+                else
                 {
-                    if(value != "")
+                    if (!SPIFFS.remove("/http_ssl.key"))
                     {
-                        File file = SPIFFS.open("/http_ssl.key", FILE_WRITE);
-                        if (!file)
-                        {
-                            Log->println("Failed to open /http_ssl.key for writing");
-                        }
-                        else
-                        {
-                            if (!file.print(value))
-                            {
-                                Log->println("Failed to write /http_ssl.key");
-                            }
-                            file.close();
-                        }
+                        Log->println("Failed to delete /http_ssl.key");
                     }
-                    else
-                    {
-                        if (!SPIFFS.remove("/http_ssl.key"))
-                        {
-                            Log->println("Failed to delete /http_ssl.key");
-                        }
-                    }
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesNoReconnect = true;
                 }
+                restartServicesNoReconnect = true;
             }
         }
-        else if(key == "HTTPGEN" && nuki_hub_https_server_enabled)
-        {
+    }
+    if(request->hasParam("HTTPGEN") && nuki_hub_https_server_enabled)
+    {
 #ifdef NUKI_HUB_HTTPS_SERVER
-            createSSLCertificate();
+        createSSLCertificate();
 #endif
-            Log->print("Setting changed: ");
-            Log->println(key);
+        configChanged = true;
+    }
+    if(request->hasParam("UPTIME"))
+    {
+        _preferences->putBool(preference_update_time, isParameterTrue(request, "UPTIME"));
+    }
+    if(request->hasParam("TIMESRV"))
+    {
+        value = request->getParam("TIMESRV")->value();
+        if(_preferences->getString(preference_time_server, "pool.ntp.org") != value)
+        {
+            _preferences->putString(preference_time_server, value);
+
             configChanged = true;
         }
-        else if(key == "UPTIME")
+    }
+    if(request->hasParam("NWHW"))
+    {
+        value = request->getParam("NWHW")->value();
+        if(_preferences->getInt(preference_network_hardware, 0) != value.toInt())
         {
-            if(_preferences->getBool(preference_update_time, false) != (value == "1"))
+            if(value.toInt() > 1)
             {
-                _preferences->putBool(preference_update_time, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
-            }
-        }
-        else if(key == "TIMESRV")
-        {
-            if(_preferences->getString(preference_time_server, "pool.ntp.org") != value)
-            {
-                _preferences->putString(preference_time_server, value);
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "NWHW")
-        {
-            if(_preferences->getInt(preference_network_hardware, 0) != value.toInt())
-            {
-                if(value.toInt() > 1)
+                networkReconfigure = true;
+                if(value.toInt() != 11)
                 {
-                    networkReconfigure = true;
-                    if(value.toInt() != 11)
-                    {
-                        _preferences->putInt(preference_network_custom_phy, 0);
-                    }
-                }
-                _preferences->putInt(preference_network_hardware, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "NWCUSTPHY")
-        {
-            if(_preferences->getInt(preference_network_custom_phy, 0) != value.toInt())
-            {
-                networkReconfigure = true;
-                _preferences->putInt(preference_network_custom_phy, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "NWCUSTADDR")
-        {
-            if(_preferences->getInt(preference_network_custom_addr, -1) != value.toInt())
-            {
-                networkReconfigure = true;
-                _preferences->putInt(preference_network_custom_addr, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "NWCUSTIRQ")
-        {
-            if(_preferences->getInt(preference_network_custom_irq, 0) != value.toInt())
-            {
-                networkReconfigure = true;
-                _preferences->putInt(preference_network_custom_irq, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "NWCUSTRST")
-        {
-            if(_preferences->getInt(preference_network_custom_rst, 0) != value.toInt())
-            {
-                networkReconfigure = true;
-                _preferences->putInt(preference_network_custom_rst, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "NWCUSTCS")
-        {
-            if(_preferences->getInt(preference_network_custom_cs, 0) != value.toInt())
-            {
-                networkReconfigure = true;
-                _preferences->putInt(preference_network_custom_cs, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "NWCUSTSCK")
-        {
-            if(_preferences->getInt(preference_network_custom_sck, 0) != value.toInt())
-            {
-                networkReconfigure = true;
-                _preferences->putInt(preference_network_custom_sck, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "NWCUSTMISO")
-        {
-            if(_preferences->getInt(preference_network_custom_miso, 0) != value.toInt())
-            {
-                networkReconfigure = true;
-                _preferences->putInt(preference_network_custom_miso, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "NWCUSTMOSI")
-        {
-            if(_preferences->getInt(preference_network_custom_mosi, 0) != value.toInt())
-            {
-                networkReconfigure = true;
-                _preferences->putInt(preference_network_custom_mosi, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "NWCUSTPWR")
-        {
-            if(_preferences->getInt(preference_network_custom_pwr, 0) != value.toInt())
-            {
-                networkReconfigure = true;
-                _preferences->putInt(preference_network_custom_pwr, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "NWCUSTMDIO")
-        {
-            if(_preferences->getInt(preference_network_custom_mdio, 0) != value.toInt())
-            {
-                networkReconfigure = true;
-                _preferences->putInt(preference_network_custom_mdio, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "NWCUSTMDC")
-        {
-            if(_preferences->getInt(preference_network_custom_mdc, 0) != value.toInt())
-            {
-                networkReconfigure = true;
-                _preferences->putInt(preference_network_custom_mdc, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "NWCUSTCLK")
-        {
-            if(_preferences->getInt(preference_network_custom_clk, 0) != value.toInt())
-            {
-                networkReconfigure = true;
-                _preferences->putInt(preference_network_custom_clk, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "RSSI")
-        {
-            if(_preferences->getInt(preference_rssi_publish_interval, 60) != value.toInt())
-            {
-                _preferences->putInt(preference_rssi_publish_interval, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "HTTPSFQDN")
-        {
-            if(_preferences->getString(preference_https_fqdn, "") != value)
-            {
-                _preferences->putString(preference_https_fqdn, value);
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
-            }
-        }
-        else if(key == "DUOHOST")
-        {
-            if(value != "*")
-            {
-                if(_preferences->getString(preference_cred_duo_host, "") != value)
-                {
-                    _preferences->putString(preference_cred_duo_host, value);
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesNoReconnect = true;
-                    clearSession = true;
-                    newMFA = true;
+                    _preferences->putInt(preference_network_custom_phy, 0);
                 }
             }
+            _preferences->putInt(preference_network_hardware, value.toInt());
+
+            configChanged = true;
         }
-        else if(key == "DUOIKEY")
+    }
+    if(request->hasParam("NWCUSTPHY"))
+    {
+        value = request->getParam("NWCUSTPHY")->value();
+        if(_preferences->getInt(preference_network_custom_phy, 0) != value.toInt())
         {
-            if(value != "*")
-            {
-                if(_preferences->getString(preference_cred_duo_ikey, "") != value)
-                {
-                    _preferences->putString(preference_cred_duo_ikey, value);
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesNoReconnect = true;
-                    clearSession = true;
-                    newMFA = true;
-                }
-            }
+            networkReconfigure = true;
+            _preferences->putInt(preference_network_custom_phy, value.toInt());
+
+            configChanged = true;
         }
-        else if(key == "DUOSKEY")
+    }
+    if(request->hasParam("NWCUSTADDR"))
+    {
+        value = request->getParam("NWCUSTADDR")->value();
+        if(_preferences->getInt(preference_network_custom_addr, -1) != value.toInt())
         {
-            if(value != "*")
-            {
-                if(_preferences->getString(preference_cred_duo_skey, "") != value)
-                {
-                    _preferences->putString(preference_cred_duo_skey, value);
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesNoReconnect = true;
-                    clearSession = true;
-                    newMFA = true;
-                }
-            }
+            networkReconfigure = true;
+            _preferences->putInt(preference_network_custom_addr, value.toInt());
+
+            configChanged = true;
         }
-        else if(key == "DUOUSER")
+    }
+    if(request->hasParam("NWCUSTIRQ"))
+    {
+        value = request->getParam("NWCUSTIRQ")->value();
+        if(_preferences->getInt(preference_network_custom_irq, 0) != value.toInt())
         {
-            if(value != "*")
-            {
-                if(_preferences->getString(preference_cred_duo_user, "") != value)
-                {
-                    _preferences->putString(preference_cred_duo_user, value);
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesNoReconnect = true;
-                    clearSession = true;
-                    newMFA = true;
-                }
-            }
+            networkReconfigure = true;
+            _preferences->putInt(preference_network_custom_irq, value.toInt());
+
+            configChanged = true;
         }
-        else if(key == "DUOENA")
+    }
+    if(request->hasParam("NWCUSTRST"))
+    {
+        value = request->getParam("NWCUSTRST")->value();
+        if(_preferences->getInt(preference_network_custom_rst, 0) != value.toInt())
         {
-            if(_preferences->getBool(preference_cred_duo_enabled, false) != (value == "1"))
+            networkReconfigure = true;
+            _preferences->putInt(preference_network_custom_rst, value.toInt());
+
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("NWCUSTCS"))
+    {
+        value = request->getParam("NWCUSTCS")->value();
+        if(_preferences->getInt(preference_network_custom_cs, 0) != value.toInt())
+        {
+            networkReconfigure = true;
+            _preferences->putInt(preference_network_custom_cs, value.toInt());
+
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("NWCUSTSCK"))
+    {
+        value = request->getParam("NWCUSTSCK")->value();
+        if(_preferences->getInt(preference_network_custom_sck, 0) != value.toInt())
+        {
+            networkReconfigure = true;
+            _preferences->putInt(preference_network_custom_sck, value.toInt());
+
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("NWCUSTMISO"))
+    {
+        value = request->getParam("NWCUSTMISO")->value();
+        if(_preferences->getInt(preference_network_custom_miso, 0) != value.toInt())
+        {
+            networkReconfigure = true;
+            _preferences->putInt(preference_network_custom_miso, value.toInt());
+
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("NWCUSTMOSI"))
+    {
+        value = request->getParam("NWCUSTMOSI")->value();
+        if(_preferences->getInt(preference_network_custom_mosi, 0) != value.toInt())
+        {
+            networkReconfigure = true;
+            _preferences->putInt(preference_network_custom_mosi, value.toInt());
+
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("NWCUSTPWR"))
+    {
+        value = request->getParam("NWCUSTPWR")->value();
+        if(_preferences->getInt(preference_network_custom_pwr, 0) != value.toInt())
+        {
+            networkReconfigure = true;
+            _preferences->putInt(preference_network_custom_pwr, value.toInt());
+
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("NWCUSTMDIO"))
+    {
+        value = request->getParam("NWCUSTMDIO")->value();
+        if(_preferences->getInt(preference_network_custom_mdio, 0) != value.toInt())
+        {
+            networkReconfigure = true;
+            _preferences->putInt(preference_network_custom_mdio, value.toInt());
+
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("NWCUSTMDC"))
+    {
+        value = request->getParam("NWCUSTMDC")->value();
+        if(_preferences->getInt(preference_network_custom_mdc, 0) != value.toInt())
+        {
+            networkReconfigure = true;
+            _preferences->putInt(preference_network_custom_mdc, value.toInt());
+
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("NWCUSTCLK"))
+    {
+        value = request->getParam("NWCUSTCLK")->value();
+        if(_preferences->getInt(preference_network_custom_clk, 0) != value.toInt())
+        {
+            networkReconfigure = true;
+            _preferences->putInt(preference_network_custom_clk, value.toInt());
+
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("RSSI"))
+    {
+        value = request->getParam("RSSI")->value();
+        if(_preferences->getInt(preference_rssi_publish_interval, 60) != value.toInt())
+        {
+            _preferences->putInt(preference_rssi_publish_interval, value.toInt());
+
+        }
+    }
+    if(request->hasParam("HTTPSFQDN"))
+    {
+        value = request->getParam("HTTPSFQDN")->value();
+        if(_preferences->getString(preference_https_fqdn, "") != value)
+        {
+            _preferences->putString(preference_https_fqdn, value);
+
+            restartServicesNoReconnect = true;
+        }
+    }
+    if(request->hasParam("DUOHOST"))
+    {
+        value = request->getParam("DUOHOST")->value();
+        if(value != "*")
+        {
+            if(_preferences->getString(preference_cred_duo_host, "") != value)
             {
-                _preferences->putBool(preference_cred_duo_enabled, (value == "1"));
-                if (value == "1")
-                {
-                    _preferences->putBool(preference_update_time, true);
-                }
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putString(preference_cred_duo_host, value);
                 restartServicesNoReconnect = true;
                 clearSession = true;
                 newMFA = true;
             }
         }
-        else if(key == "DUOBYPASS")
+    }
+    if(request->hasParam("DUOIKEY"))
+    {
+        value = request->getParam("DUOIKEY")->value();
+        if(value != "*")
         {
-            if(_preferences->getBool(preference_cred_bypass_boot_btn_enabled, false) != (value == "1"))
+            if(_preferences->getString(preference_cred_duo_ikey, "") != value)
             {
-                _preferences->putBool(preference_cred_bypass_boot_btn_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
-            }
-        }
-        else if(key == "DUOBYPASSHIGH")
-        {
-            if(_preferences->getInt(preference_cred_bypass_gpio_high, -1) != value.toInt())
-            {
-                _preferences->putInt(preference_cred_bypass_gpio_high, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
-            }
-        }
-        else if(key == "DUOBYPASSLOW")
-        {
-            if(_preferences->getInt(preference_cred_bypass_gpio_low, -1) != value.toInt())
-            {
-                _preferences->putInt(preference_cred_bypass_gpio_low, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
-            }
-        }
-        else if(key == "DUOAPPROVAL")
-        {
-            if(_preferences->getBool(preference_cred_duo_approval, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_cred_duo_approval, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
-            }
-        }
-        else if(key == "CREDLFTM")
-        {
-            if(_preferences->getInt(preference_cred_session_lifetime, 3600) != value.toInt())
-            {
-                _preferences->putInt(preference_cred_session_lifetime, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putString(preference_cred_duo_ikey, value);
                 restartServicesNoReconnect = true;
                 clearSession = true;
+                newMFA = true;
             }
         }
-        else if(key == "CREDLFTMRMBR")
+    }
+    if(request->hasParam("DUOSKEY"))
+    {
+        value = request->getParam("DUOSKEY")->value();
+        if(value != "*")
         {
-            if(_preferences->getInt(preference_cred_session_lifetime_remember, 720) != value.toInt())
+            if(_preferences->getString(preference_cred_duo_skey, "") != value)
             {
-                _preferences->putInt(preference_cred_session_lifetime_remember, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putString(preference_cred_duo_skey, value);
                 restartServicesNoReconnect = true;
                 clearSession = true;
+                newMFA = true;
             }
         }
-        else if(key == "CREDDUOLFTM")
+    }
+    if(request->hasParam("DUOUSER"))
+    {
+        value = request->getParam("DUOUSER")->value();
+        if(value != "*")
         {
-            if(_preferences->getInt(preference_cred_session_lifetime_duo, 3600) != value.toInt())
+            if(_preferences->getString(preference_cred_duo_user, "") != value)
             {
-                _preferences->putInt(preference_cred_session_lifetime_duo, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putString(preference_cred_duo_user, value);
                 restartServicesNoReconnect = true;
                 clearSession = true;
+                newMFA = true;
             }
         }
-        else if(key == "CREDDUOLFTMRMBR")
+    }
+    if(request->hasParam("DUOENA"))
+    {
+        bool v = isParameterTrue(request, "DUOENA");
+        if(_preferences->getBool(preference_cred_duo_enabled, false) != v)
         {
-            if(_preferences->getInt(preference_cred_session_lifetime_duo_remember, 720) != value.toInt())
+            _preferences->putBool(preference_cred_duo_enabled, v);
+            if (v)
             {
-                _preferences->putInt(preference_cred_session_lifetime_duo_remember, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
-                clearSession = true;
+                _preferences->putBool(preference_update_time, true);
             }
+
+            restartServicesNoReconnect = true;
+            clearSession = true;
+            newMFA = true;
         }
-        else if(key == "CREDTOTPLFTM")
+    }
+    if(request->hasParam("DUOBYPASS"))
+    {
+        bool v = isParameterTrue(request, "DUOBYPASS");
+        if(_preferences->getBool(preference_cred_bypass_boot_btn_enabled, false) != v)
         {
-            if(_preferences->getInt(preference_cred_session_lifetime_totp, 3600) != value.toInt())
+            _preferences->putBool(preference_cred_bypass_boot_btn_enabled, v);
+            restartServicesNoReconnect = true;
+        }
+    }
+    if(request->hasParam("DUOBYPASSHIGH"))
+    {
+        value = request->getParam("DUOBYPASSHIGH")->value();
+        if(_preferences->getInt(preference_cred_bypass_gpio_high, -1) != value.toInt())
+        {
+            _preferences->putInt(preference_cred_bypass_gpio_high, value.toInt());
+
+            restartServicesNoReconnect = true;
+        }
+    }
+    if(request->hasParam("DUOBYPASSLOW"))
+    {
+        value = request->getParam("DUOBYPASSLOW")->value();
+        if(_preferences->getInt(preference_cred_bypass_gpio_low, -1) != value.toInt())
+        {
+            _preferences->putInt(preference_cred_bypass_gpio_low, value.toInt());
+
+            restartServicesNoReconnect = true;
+        }
+    }
+    if(request->hasParam("DUOAPPROVAL"))
+    {
+        bool v = isParameterTrue(request, "DUOAPPROVAL");
+        if(_preferences->getBool(preference_cred_duo_approval, false) != v)
+        {
+            _preferences->putBool(preference_cred_duo_approval, v);
+            restartServicesNoReconnect = true;
+        }
+    }
+    if(request->hasParam("CREDLFTM"))
+    {
+        value = request->getParam("CREDLFTM")->value();
+        if(_preferences->getInt(preference_cred_session_lifetime, 3600) != value.toInt())
+        {
+            _preferences->putInt(preference_cred_session_lifetime, value.toInt());
+
+            restartServicesNoReconnect = true;
+            clearSession = true;
+        }
+    }
+    if(request->hasParam("CREDLFTMRMBR"))
+    {
+        value = request->getParam("CREDLFTMRMBR")->value();
+        if(_preferences->getInt(preference_cred_session_lifetime_remember, 720) != value.toInt())
+        {
+            _preferences->putInt(preference_cred_session_lifetime_remember, value.toInt());
+
+            restartServicesNoReconnect = true;
+            clearSession = true;
+        }
+    }
+    if(request->hasParam("CREDDUOLFTM"))
+    {
+        value = request->getParam("CREDDUOLFTM")->value();
+        if(_preferences->getInt(preference_cred_session_lifetime_duo, 3600) != value.toInt())
+        {
+            _preferences->putInt(preference_cred_session_lifetime_duo, value.toInt());
+
+            restartServicesNoReconnect = true;
+            clearSession = true;
+        }
+    }
+    if(request->hasParam("CREDDUOLFTMRMBR"))
+    {
+        value = request->getParam("CREDDUOLFTMRMBR")->value();
+        if(_preferences->getInt(preference_cred_session_lifetime_duo_remember, 720) != value.toInt())
+        {
+            _preferences->putInt(preference_cred_session_lifetime_duo_remember, value.toInt());
+
+            restartServicesNoReconnect = true;
+            clearSession = true;
+        }
+    }
+    if(request->hasParam("CREDTOTPLFTM"))
+    {
+        value = request->getParam("CREDTOTPLFTM")->value();
+        if(_preferences->getInt(preference_cred_session_lifetime_totp, 3600) != value.toInt())
+        {
+            _preferences->putInt(preference_cred_session_lifetime_totp, value.toInt());
+
+            restartServicesNoReconnect = true;
+            clearSession = true;
+        }
+    }
+    if(request->hasParam("CREDTOTPLFTMRMBR"))
+    {
+        value = request->getParam("CREDTOTPLFTMRMBR")->value();
+        if(_preferences->getInt(preference_cred_session_lifetime_totp_remember, 720) != value.toInt())
+        {
+            _preferences->putInt(preference_cred_session_lifetime_totp_remember, value.toInt());
+
+            restartServicesNoReconnect = true;
+            clearSession = true;
+        }
+    }
+    if(request->hasParam("HADEVDISC"))
+    {
+        bool v = isParameterTrue(request, "DUOAPPROVAL");
+        if(_preferences->getBool(preference_hass_device_discovery, false) != v)
+        {
+            _network->disableHASS();
+            _preferences->putBool(preference_hass_device_discovery, v);
+            restartServicesReconnect = true;
+        }
+    }
+    if(request->hasParam("ENHADISC"))
+    {
+        bool v = isParameterTrue(request, "ENHADISC");
+        if(_preferences->getBool(preference_mqtt_hass_enabled, false) != v)
+        {
+            _network->disableHASS();
+            _preferences->putBool(preference_mqtt_hass_enabled, v);
+
+            restartServicesReconnect = true;
+        }
+    }
+    if(request->hasParam("HASSDISCOVERY"))
+    {
+        value = request->getParam("HASSDISCOVERY")->value();
+        if(_preferences->getString(preference_mqtt_hass_discovery, "") != value)
+        {
+            _network->disableHASS();
+            _preferences->putString(preference_mqtt_hass_discovery, value);
+
+            restartServicesReconnect = true;
+        }
+    }
+    if(request->hasParam("OPENERCONT"))
+    {
+        bool v = isParameterTrue(request, "OPENERCONT");
+        if(_preferences->getBool(preference_opener_continuous_mode, false) != v)
+        {
+            _preferences->putBool(preference_opener_continuous_mode, v);
+        }
+    }
+    if(request->hasParam("HASSCUURL"))
+    {
+        value = request->getParam("HASSCUURL")->value();
+        if(_preferences->getString(preference_mqtt_hass_cu_url, "") != value)
+        {
+            _preferences->putString(preference_mqtt_hass_cu_url, value);
+
+        }
+    }
+    if(request->hasParam("HOSTNAME"))
+    {
+        value = request->getParam("HOSTNAME")->value();
+        if(_preferences->getString(preference_hostname, "") != value)
+        {
+            _preferences->putString(preference_hostname, value);
+
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("NETTIMEOUT"))
+    {
+        value = request->getParam("NETTIMEOUT")->value();
+        if(_preferences->getInt(preference_network_timeout, 60) != value.toInt())
+        {
+            _preferences->putInt(preference_network_timeout, value.toInt());
+
+        }
+    }
+    if(request->hasParam("FINDBESTRSSI"))
+    {
+        bool v = isParameterTrue(request, "FINDBESTRSSI");
+        _preferences->putBool(preference_find_best_rssi, v);
+    }
+    if(request->hasParam("RSTDISC"))
+    {
+        bool v = isParameterTrue(request, "RSTDISC");
+        _preferences->putBool(preference_restart_on_disconnect, v);
+    }
+    if(request->hasParam("MQTTLOG"))
+    {
+        bool v = isParameterTrue(request, "MQTTLOG");
+        if(_preferences->getBool(preference_mqtt_log_enabled, false) != v)
+        {
+            _preferences->putBool(preference_mqtt_log_enabled, v);
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("MQTTSENA"))
+    {
+        bool v = isParameterTrue(request, "MQTTSENA");
+        if(_preferences->getBool(preference_mqtt_ssl_enabled, false) != v)
+        {
+            _preferences->putBool(preference_mqtt_ssl_enabled, v);
+
+            restartServicesReconnect = true;
+        }
+    }
+    if(request->hasParam("WEBLOG"))
+    {
+        bool v = isParameterTrue(request, "WEBLOG");
+        if(_preferences->getBool(preference_webserial_enabled, false) != v)
+        {
+            _preferences->putBool(preference_webserial_enabled, v);
+
+            restartServicesNoReconnect = true;
+        }
+    }
+    if(request->hasParam("FRCHSTUPD"))
+    {
+        bool v = isParameterTrue(request, "FRCHSTUPD");
+        if(_preferences->getBool(preference_force_hosted_update, false) != v)
+        {
+            _preferences->putBool(preference_force_hosted_update, v);
+
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("CHECKUPDATE"))
+    {
+        bool v = isParameterTrue(request, "CHECKUPDATE");
+        if(_preferences->getBool(preference_check_updates, false) != v)
+        {
+            _preferences->putBool(preference_check_updates, v);
+
+            restartServicesReconnect = true;
+        }
+    }
+    if(request->hasParam("UPDATEMQTT"))
+    {
+        bool v = isParameterTrue(request, "UPDATEMQTT");
+        if(_preferences->getBool(preference_update_from_mqtt, false) != v)
+        {
+            _preferences->putBool(preference_update_from_mqtt, v);
+
+            restartServicesReconnect = true;
+        }
+    }
+    if(request->hasParam("OFFHYBRID"))
+    {
+        bool v = isParameterTrue(request, "OFFHYBRID");
+        if(_preferences->getBool(preference_official_hybrid_enabled, false) != v)
+        {
+            _preferences->putBool(preference_official_hybrid_enabled, v);
+            if(v)
             {
-                _preferences->putInt(preference_cred_session_lifetime_totp, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
-                clearSession = true;
+                _preferences->putBool(preference_register_as_app, true);
             }
+
+            restartServicesReconnect = true;
         }
-        else if(key == "CREDTOTPLFTMRMBR")
+    }
+    if(request->hasParam("HYBRIDACT"))
+    {
+        bool v = isParameterTrue(request, "HYBRIDACT");
+        if(_preferences->getBool(preference_official_hybrid_actions, false) != v)
         {
-            if(_preferences->getInt(preference_cred_session_lifetime_totp_remember, 720) != value.toInt())
+            _preferences->putBool(preference_official_hybrid_actions, v);
+            if(v)
             {
-                _preferences->putInt(preference_cred_session_lifetime_totp_remember, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
-                clearSession = true;
+                _preferences->putBool(preference_register_as_app, true);
             }
         }
-        else if(key == "HADEVDISC")
+    }
+    if(request->hasParam("HYBRIDTIMER"))
+    {
+        value = request->getParam("HYBRIDTIMER")->value();
+        if(_preferences->getInt(preference_query_interval_hybrid_lockstate, 600) != value.toInt())
         {
-            if(_preferences->getBool(preference_hass_device_discovery, false) != (value == "1"))
-            {
-                _network->disableHASS();
-                _preferences->putBool(preference_hass_device_discovery, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
+            _preferences->putInt(preference_query_interval_hybrid_lockstate, value.toInt());
+
         }
-        else if(key == "ENHADISC")
+    }
+    if(request->hasParam("HYBRIDRETRY"))
+    {
+        value = request->getParam("HYBRIDRETRY")->value();
+        if(_preferences->getBool(preference_official_hybrid_retry, false) != (value == "1"))
         {
-            if(_preferences->getBool(preference_mqtt_hass_enabled, false) != (value == "1"))
-            {
-                _network->disableHASS();
-                _preferences->putBool(preference_mqtt_hass_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
+            _preferences->putBool(preference_official_hybrid_retry, (value == "1"));
+
         }
-        else if(key == "HASSDISCOVERY")
+    }
+    if(request->hasParam("HYBRIDREBOOT"))
+    {
+        bool v = isParameterTrue(request, "HYBRIDACT");
+        if(_preferences->getBool(preference_hybrid_reboot_on_disconnect, false) != v)
         {
-            if(_preferences->getString(preference_mqtt_hass_discovery, "") != value)
-            {
-                _network->disableHASS();
-                _preferences->putString(preference_mqtt_hass_discovery, value);
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
+            _preferences->putBool(preference_hybrid_reboot_on_disconnect, v);
+
+            restartServicesReconnect = true;
         }
-        else if(key == "OPENERCONT")
+    }
+    if(request->hasParam("DISNONJSON"))
+    {
+        bool v = isParameterTrue(request, "DISNONJSON");
+        if(_preferences->getBool(preference_disable_non_json, false) != v)
         {
-            if(_preferences->getBool(preference_opener_continuous_mode, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_opener_continuous_mode, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
+            _preferences->putBool(preference_disable_non_json, v);
+
+            restartServicesReconnect = true;
         }
-        else if(key == "HASSCUURL")
+    }
+    if(request->hasParam("DHCPENA"))
+    {
+        bool v = isParameterTrue(request, "DHCPENA");
+        if(_preferences->getBool(preference_ip_dhcp_enabled, true) != v)
         {
-            if(_preferences->getString(preference_mqtt_hass_cu_url, "") != value)
-            {
-                _preferences->putString(preference_mqtt_hass_cu_url, value);
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
+            _preferences->putBool(preference_ip_dhcp_enabled, v);
+
+            configChanged = true;
         }
-        else if(key == "HOSTNAME")
+    }
+    if(request->hasParam("IPADDR"))
+    {
+        value = request->getParam("IPADDR")->value();
+        if(_preferences->getString(preference_ip_address, "") != value)
         {
-            if(_preferences->getString(preference_hostname, "") != value)
-            {
-                _preferences->putString(preference_hostname, value);
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
+            _preferences->putString(preference_ip_address, value);
+
+            configChanged = true;
         }
-        else if(key == "NETTIMEOUT")
+    }
+    if(request->hasParam("IPSUB"))
+    {
+        value = request->getParam("IPSUB")->value();
+        if(_preferences->getString(preference_ip_subnet, "") != value)
         {
-            if(_preferences->getInt(preference_network_timeout, 60) != value.toInt())
-            {
-                _preferences->putInt(preference_network_timeout, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
+            _preferences->putString(preference_ip_subnet, value);
+
+            configChanged = true;
         }
-        else if(key == "FINDBESTRSSI")
+    }
+    if(request->hasParam("IPGTW"))
+    {
+        value = request->getParam("IPGTW")->value();
+        if(_preferences->getString(preference_ip_gateway, "") != value)
         {
-            if(_preferences->getBool(preference_find_best_rssi, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_find_best_rssi, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
+            _preferences->putString(preference_ip_gateway, value);
+
+            configChanged = true;
         }
-        else if(key == "RSTDISC")
+    }
+    if(request->hasParam("DNSSRV"))
+    {
+        value = request->getParam("DNSSRV")->value();
+        if(_preferences->getString(preference_ip_dns_server, "") != value)
         {
-            if(_preferences->getBool(preference_restart_on_disconnect, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_restart_on_disconnect, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
+            _preferences->putString(preference_ip_dns_server, value);
+
+            configChanged = true;
         }
-        else if(key == "MQTTLOG")
+    }
+    if(request->hasParam("LSTINT"))
+    {
+        value = request->getParam("LSTINT")->value();
+        if(_preferences->getInt(preference_query_interval_lockstate, 1800) != value.toInt())
         {
-            if(_preferences->getBool(preference_mqtt_log_enabled, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_mqtt_log_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
+            _preferences->putInt(preference_query_interval_lockstate, value.toInt());
+
         }
-        else if(key == "MQTTSENA")
+    }
+    if(request->hasParam("CFGINT"))
+    {
+        value = request->getParam("CFGINT")->value();
+        if(_preferences->getInt(preference_query_interval_configuration, 3600) != value.toInt())
         {
-            if(_preferences->getBool(preference_mqtt_ssl_enabled, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_mqtt_ssl_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
+            _preferences->putInt(preference_query_interval_configuration, value.toInt());
+
         }
-        else if(key == "WEBLOG")
+    }
+    if(request->hasParam("BATINT"))
+    {
+        value = request->getParam("BATINT")->value();
+        if(_preferences->getInt(preference_query_interval_battery, 1800) != value.toInt())
         {
-            if(_preferences->getBool(preference_webserial_enabled, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_webserial_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
-            }
+            _preferences->putInt(preference_query_interval_battery, value.toInt());
+
         }
-        else if(key == "FRCHSTUPD")
+    }
+    if(request->hasParam("KPINT"))
+    {
+        value = request->getParam("KPINT")->value();
+        if(_preferences->getInt(preference_query_interval_keypad, 1800) != value.toInt())
         {
-            if(_preferences->getBool(preference_force_hosted_update, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_force_hosted_update, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
+            _preferences->putInt(preference_query_interval_keypad, value.toInt());
+
         }
-        else if(key == "CHECKUPDATE")
+    }
+    if(request->hasParam("NRTRY"))
+    {
+        value = request->getParam("NRTRY")->value();
+        if(_preferences->getInt(preference_command_nr_of_retries, 3) != value.toInt())
         {
-            if(_preferences->getBool(preference_check_updates, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_check_updates, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
+            _preferences->putInt(preference_command_nr_of_retries, value.toInt());
+
         }
-        else if(key == "UPDATEMQTT")
+    }
+    if(request->hasParam("TRYDLY"))
+    {
+        value = request->getParam("TRYDLY")->value();
+        if(_preferences->getInt(preference_command_retry_delay, 100) != value.toInt())
         {
-            if(_preferences->getBool(preference_update_from_mqtt, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_update_from_mqtt, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
+            _preferences->putInt(preference_command_retry_delay, value.toInt());
+
         }
-        else if(key == "OFFHYBRID")
-        {
-            if(_preferences->getBool(preference_official_hybrid_enabled, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_official_hybrid_enabled, (value == "1"));
-                if((value == "1"))
-                {
-                    _preferences->putBool(preference_register_as_app, true);
-                }
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
-        }
-        else if(key == "HYBRIDACT")
-        {
-            if(_preferences->getBool(preference_official_hybrid_actions, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_official_hybrid_actions, (value == "1"));
-                if(value == "1")
-                {
-                    _preferences->putBool(preference_register_as_app, true);
-                }
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "HYBRIDTIMER")
-        {
-            if(_preferences->getInt(preference_query_interval_hybrid_lockstate, 600) != value.toInt())
-            {
-                _preferences->putInt(preference_query_interval_hybrid_lockstate, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "HYBRIDRETRY")
-        {
-            if(_preferences->getBool(preference_official_hybrid_retry, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_official_hybrid_retry, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "HYBRIDREBOOT")
-        {
-            if(_preferences->getBool(preference_hybrid_reboot_on_disconnect, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_hybrid_reboot_on_disconnect, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
-        }
-        else if(key == "DISNONJSON")
-        {
-            if(_preferences->getBool(preference_disable_non_json, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_disable_non_json, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
-        }
-        else if(key == "DHCPENA")
-        {
-            if(_preferences->getBool(preference_ip_dhcp_enabled, true) != (value == "1"))
-            {
-                _preferences->putBool(preference_ip_dhcp_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "IPADDR")
-        {
-            if(_preferences->getString(preference_ip_address, "") != value)
-            {
-                _preferences->putString(preference_ip_address, value);
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "IPSUB")
-        {
-            if(_preferences->getString(preference_ip_subnet, "") != value)
-            {
-                _preferences->putString(preference_ip_subnet, value);
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "IPGTW")
-        {
-            if(_preferences->getString(preference_ip_gateway, "") != value)
-            {
-                _preferences->putString(preference_ip_gateway, value);
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "DNSSRV")
-        {
-            if(_preferences->getString(preference_ip_dns_server, "") != value)
-            {
-                _preferences->putString(preference_ip_dns_server, value);
-                Log->print("Setting changed: ");
-                Log->println(key);
-                configChanged = true;
-            }
-        }
-        else if(key == "LSTINT")
-        {
-            if(_preferences->getInt(preference_query_interval_lockstate, 1800) != value.toInt())
-            {
-                _preferences->putInt(preference_query_interval_lockstate, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "CFGINT")
-        {
-            if(_preferences->getInt(preference_query_interval_configuration, 3600) != value.toInt())
-            {
-                _preferences->putInt(preference_query_interval_configuration, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "BATINT")
-        {
-            if(_preferences->getInt(preference_query_interval_battery, 1800) != value.toInt())
-            {
-                _preferences->putInt(preference_query_interval_battery, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "KPINT")
-        {
-            if(_preferences->getInt(preference_query_interval_keypad, 1800) != value.toInt())
-            {
-                _preferences->putInt(preference_query_interval_keypad, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "NRTRY")
-        {
-            if(_preferences->getInt(preference_command_nr_of_retries, 3) != value.toInt())
-            {
-                _preferences->putInt(preference_command_nr_of_retries, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "TRYDLY")
-        {
-            if(_preferences->getInt(preference_command_retry_delay, 100) != value.toInt())
-            {
-                _preferences->putInt(preference_command_retry_delay, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "TXPWR")
-        {
+    }
+    if(request->hasParam("TXPWR"))
+    {
+        value = request->getParam("TXPWR")->value();
 #if defined(CONFIG_IDF_TARGET_ESP32)
-            if(value.toInt() >= -12 && value.toInt() <= 9)
+        if(value.toInt() >= -12 && value.toInt() <= 9)
 #else
-            if(value.toInt() >= -12 && value.toInt() <= 20)
+        if(value.toInt() >= -12 && value.toInt() <= 20)
 #endif
+        {
+            if(_preferences->getInt(preference_ble_tx_power, 9) != value.toInt())
             {
-                if(_preferences->getInt(preference_ble_tx_power, 9) != value.toInt())
-                {
-                    _preferences->putInt(preference_ble_tx_power, value.toInt());
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                }
+                _preferences->putInt(preference_ble_tx_power, value.toInt());
             }
         }
-        else if(key == "RSBC")
+    }
+    if(request->hasParam("RSBC"))
+    {
+        value = request->getParam("RSBC")->value();
+        if(_preferences->getInt(preference_restart_ble_beacon_lost, 60) != value.toInt())
         {
-            if(_preferences->getInt(preference_restart_ble_beacon_lost, 60) != value.toInt())
-            {
-                _preferences->putInt(preference_restart_ble_beacon_lost, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
+            _preferences->putInt(preference_restart_ble_beacon_lost, value.toInt());
+
         }
-        else if(key == "TSKNTWK")
+    }
+    if(request->hasParam("TSKNTWK"))
+    {
+        value = request->getParam("TSKNTWK")->value();
+        if(value.toInt() > 12287 && value.toInt() < 65537)
         {
-            if(value.toInt() > 12287 && value.toInt() < 65537)
+            if(_preferences->getInt(preference_task_size_network, NETWORK_TASK_SIZE) != value.toInt())
             {
-                if(_preferences->getInt(preference_task_size_network, NETWORK_TASK_SIZE) != value.toInt())
-                {
-                    _preferences->putInt(preference_task_size_network, value.toInt());
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    configChanged = true;
-                }
-            }
-        }
-        else if(key == "TSKNUKI")
-        {
-            if(value.toInt() > 8191 && value.toInt() < 65537)
-            {
-                if(_preferences->getInt(preference_task_size_nuki, NUKI_TASK_SIZE) != value.toInt())
-                {
-                    _preferences->putInt(preference_task_size_nuki, value.toInt());
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    configChanged = true;
-                }
-            }
-        }
-        else if(key == "BLEGENTIMEOUT")
-        {
-            if(value.toInt() > 2999 && value.toInt() < 65537)
-            {
-                if(_preferences->getInt(preference_ble_general_timeout, 10000) != value.toInt())
-                {
-                    _preferences->putInt(preference_ble_general_timeout, value.toInt());
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                }
-            }
-        }
-        else if(key == "BLECMDTIMEOUT")
-        {
-            if(value.toInt() > 2999 && value.toInt() < 65537)
-            {
-                if(_preferences->getInt(preference_ble_command_timeout, 3000) != value.toInt())
-                {
-                    _preferences->putInt(preference_ble_command_timeout, value.toInt());
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                }
-            }
-        }
-        else if(key == "ALMAX")
-        {
-            if(value.toInt() > 0 && value.toInt() < 101)
-            {
-                if(_preferences->getInt(preference_authlog_max_entries, MAX_AUTHLOG) != value.toInt())
-                {
-                    _preferences->putInt(preference_authlog_max_entries, value.toInt());
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                }
-            }
-        }
-        else if(key == "KPMAX")
-        {
-            if(value.toInt() > 0 && value.toInt() < 201)
-            {
-                if(_preferences->getInt(preference_keypad_max_entries, MAX_KEYPAD) != value.toInt())
-                {
-                    _preferences->putInt(preference_keypad_max_entries, value.toInt());
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                }
-            }
-        }
-        else if(key == "TCMAX")
-        {
-            if(value.toInt() > 0 && value.toInt() < 101)
-            {
-                if(_preferences->getInt(preference_timecontrol_max_entries, MAX_TIMECONTROL) != value.toInt())
-                {
-                    _preferences->putInt(preference_timecontrol_max_entries, value.toInt());
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                }
-            }
-        }
-        else if(key == "AUTHMAX")
-        {
-            if(value.toInt() > 0 && value.toInt() < 101)
-            {
-                if(_preferences->getInt(preference_auth_max_entries, MAX_AUTH) != value.toInt())
-                {
-                    _preferences->putInt(preference_auth_max_entries, value.toInt());
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                }
-            }
-        }
-        else if(key == "BUFFSIZE")
-        {
-            if(value.toInt() > 4095 && value.toInt() < 65537)
-            {
-                if(_preferences->getInt(preference_buffer_size, CHAR_BUFFER_SIZE) != value.toInt())
-                {
-                    _preferences->putInt(preference_buffer_size, value.toInt());
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    configChanged = true;
-                }
-            }
-        }
-        else if(key == "BTLPRST")
-        {
-            if(_preferences->getBool(preference_enable_bootloop_reset, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_enable_bootloop_reset, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "DISNTWNOCON")
-        {
-            if(_preferences->getBool(preference_disable_network_not_connected, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_disable_network_not_connected, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
-        }
-        else if(key == "OTAUPD")
-        {
-            if(_preferences->getString(preference_ota_updater_url, "") != value)
-            {
-                _preferences->putString(preference_ota_updater_url, value);
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putInt(preference_task_size_network, value.toInt());
                 configChanged = true;
             }
         }
-        else if(key == "OTAMAIN")
+    }
+    if(request->hasParam("TSKNUKI"))
+    {
+        value = request->getParam("TSKNUKI")->value();
+        if(value.toInt() > 8191 && value.toInt() < 65537)
         {
-            if(_preferences->getString(preference_ota_main_url, "") != value)
+            if(_preferences->getInt(preference_task_size_nuki, NUKI_TASK_SIZE) != value.toInt())
             {
-                _preferences->putString(preference_ota_main_url, value);
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putInt(preference_task_size_nuki, value.toInt());
                 configChanged = true;
             }
         }
-        else if(key == "SHOWSECRETS")
+    }
+    if(request->hasParam("BLEGENTIMEOUT"))
+    {
+        value = request->getParam("BLEGENTIMEOUT")->value();
+        if(value.toInt() > 2999 && value.toInt() < 65537)
         {
-            if(_preferences->getBool(preference_show_secrets, false) != (value == "1"))
+            if(_preferences->getInt(preference_ble_general_timeout, 10000) != value.toInt())
             {
-                _preferences->putBool(preference_show_secrets, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putInt(preference_ble_general_timeout, value.toInt());
             }
         }
-        else if(key == "DBGCONN")
+    }
+    if(request->hasParam("BLECMDTIMEOUT"))
+    {
+        value = request->getParam("BLECMDTIMEOUT")->value();
+        if(value.toInt() > 2999 && value.toInt() < 65537)
         {
-            if(_preferences->getBool(preference_debug_connect, false) != (value == "1"))
+            if(_preferences->getInt(preference_ble_command_timeout, 3000) != value.toInt())
             {
-                _preferences->putBool(preference_debug_connect, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
+                _preferences->putInt(preference_ble_command_timeout, value.toInt());
             }
         }
-        else if(key == "DBGCOMMU")
+    }
+    if(request->hasParam("ALMAX"))
+    {
+        value = request->getParam("ALMAX")->value();
+        if(value.toInt() > 0 && value.toInt() < 101)
         {
-            if(_preferences->getBool(preference_debug_communication, false) != (value == "1"))
+            if(_preferences->getInt(preference_authlog_max_entries, MAX_AUTHLOG) != value.toInt())
             {
-                _preferences->putBool(preference_debug_communication, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
+                _preferences->putInt(preference_authlog_max_entries, value.toInt());
             }
         }
-        else if(key == "DBGHEAP")
+    }
+    if(request->hasParam("KPMAX"))
+    {
+        value = request->getParam("KPMAX")->value();
+        if(value.toInt() > 0 && value.toInt() < 201)
         {
-            if(_preferences->getBool(preference_publish_debug_info, false) != (value == "1"))
+            if(_preferences->getInt(preference_keypad_max_entries, MAX_KEYPAD) != value.toInt())
             {
-                _preferences->putBool(preference_publish_debug_info, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
+                _preferences->putInt(preference_keypad_max_entries, value.toInt());
             }
         }
-        else if(key == "DBGREAD")
+    }
+    if(request->hasParam("TCMAX"))
+    {
+        value = request->getParam("TCMAX")->value();
+        if(value.toInt() > 0 && value.toInt() < 101)
         {
-            if(_preferences->getBool(preference_debug_readable_data, false) != (value == "1"))
+            if(_preferences->getInt(preference_timecontrol_max_entries, MAX_TIMECONTROL) != value.toInt())
             {
-                _preferences->putBool(preference_debug_readable_data, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
+                _preferences->putInt(preference_timecontrol_max_entries, value.toInt());
             }
         }
-        else if(key == "DBGHEX")
+    }
+    if(request->hasParam("AUTHMAX"))
+    {
+        value = request->getParam("AUTHMAX")->value();
+        if(value.toInt() > 0 && value.toInt() < 101)
         {
-            if(_preferences->getBool(preference_debug_hex_data, false) != (value == "1"))
+            if(_preferences->getInt(preference_auth_max_entries, MAX_AUTH) != value.toInt())
             {
-                _preferences->putBool(preference_debug_hex_data, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
+                _preferences->putInt(preference_auth_max_entries, value.toInt());
             }
         }
-        else if(key == "DBGCOMM")
+    }
+    if(request->hasParam("BUFFSIZE"))
+    {
+        value = request->getParam("BUFFSIZE")->value();
+        if(value.toInt() > 4095 && value.toInt() < 65537)
         {
-            if(_preferences->getBool(preference_debug_command, false) != (value == "1"))
+            if(_preferences->getInt(preference_buffer_size, CHAR_BUFFER_SIZE) != value.toInt())
             {
-                _preferences->putBool(preference_debug_command, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
+                _preferences->putInt(preference_buffer_size, value.toInt());
+                configChanged = true;
             }
         }
-        else if(key == "LCKFORCEID")
+    }
+    if(request->hasParam("BTLPRST"))
+    {
+        bool v = isParameterTrue(request, "BTLPRST");
+        if(_preferences->getBool(preference_enable_bootloop_reset, false) != v)
         {
-            if(_preferences->getBool(preference_lock_force_id, false) != (value == "1"))
+            _preferences->putBool(preference_enable_bootloop_reset, v);
+
+        }
+    }
+    if(request->hasParam("DISNTWNOCON"))
+    {
+        bool v = isParameterTrue(request, "DISNTWNOCON");
+        if(_preferences->getBool(preference_disable_network_not_connected, false) != v)
+        {
+            _preferences->putBool(preference_disable_network_not_connected, v);
+
+            restartServicesReconnect = true;
+        }
+    }
+    if(request->hasParam("OTAUPD"))
+    {
+        value = request->getParam("OTAUPD")->value();
+        if(_preferences->getString(preference_ota_updater_url, "") != value)
+        {
+            _preferences->putString(preference_ota_updater_url, value);
+
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("OTAMAIN"))
+    {
+        value = request->getParam("OTAMAIN")->value();
+        if(_preferences->getString(preference_ota_main_url, "") != value)
+        {
+            _preferences->putString(preference_ota_main_url, value);
+
+            configChanged = true;
+        }
+    }
+    if(request->hasParam("SHOWSECRETS"))
+    {
+        bool v = isParameterTrue(request, "SHOWSECRETS");
+        if(_preferences->getBool(preference_show_secrets, false) != v)
+        {
+            _preferences->putBool(preference_show_secrets, v);
+        }
+    }
+    if(request->hasParam("DBGCONN"))
+    {
+        bool v = isParameterTrue(request, "DBGCONN");
+        if(_preferences->getBool(preference_debug_connect, false) != v)
+        {
+            _preferences->putBool(preference_debug_connect, v);
+
+            restartServicesNoReconnect = true;
+        }
+    }
+    if(request->hasParam("DBGCOMMU"))
+    {
+        bool v = isParameterTrue(request, "DBGCOMMU");
+        if(_preferences->getBool(preference_debug_communication, false) != v)
+        {
+            _preferences->putBool(preference_debug_communication, v);
+
+            restartServicesNoReconnect = true;
+        }
+    }
+    if(request->hasParam("DBGHEAP"))
+    {
+        bool v = isParameterTrue(request, "DBGHEAP");
+        if(_preferences->getBool(preference_publish_debug_info, false) != v)
+        {
+            _preferences->putBool(preference_publish_debug_info, v);
+
+            restartServicesNoReconnect = true;
+        }
+    }
+    if(request->hasParam("DBGREAD"))
+    {
+        bool v = isParameterTrue(request, "DBGREAD");
+        if(_preferences->getBool(preference_debug_readable_data, false) != v)
+        {
+            _preferences->putBool(preference_debug_readable_data, v);
+
+            restartServicesNoReconnect = true;
+        }
+    }
+    if(request->hasParam("DBGHEX"))
+    {
+        bool v = isParameterTrue(request, "DBGHEX");
+        if(_preferences->getBool(preference_debug_hex_data, false) != v)
+        {
+            _preferences->putBool(preference_debug_hex_data, v);
+
+            restartServicesNoReconnect = true;
+        }
+    }
+    if(request->hasParam("DBGCOMM"))
+    {
+        bool v = isParameterTrue(request, "DBGCOMM");
+        if(_preferences->getBool(preference_debug_command, false) != v)
+        {
+            _preferences->putBool(preference_debug_command, v);
+
+            restartServicesNoReconnect = true;
+        }
+    }
+    if(request->hasParam("LCKFORCEID"))
+    {
+        bool v = isParameterTrue(request, "LCKFORCEID");
+        _preferences->putBool(preference_lock_force_id, v);
+    }
+    if(request->hasParam("LCKFORCEKP"))
+    {
+        bool v = isParameterTrue(request, "LCKFORCEKP");
+        _preferences->putBool(preference_lock_force_keypad, v);
+    }
+    if(request->hasParam("LCKFORCEDS"))
+    {
+        bool v = isParameterTrue(request, "LCKFORCEDS");
+        _preferences->putBool(preference_lock_force_doorsensor, v);
+    }
+    if(request->hasParam("OPFORCEID"))
+    {
+        bool v = isParameterTrue(request, "OPFORCEID");
+        _preferences->putBool(preference_opener_force_id, v);
+    }
+    if(request->hasParam("OPFORCEKP"))
+    {
+        bool v = isParameterTrue(request, "OPFORCEKP");
+        _preferences->putBool(preference_opener_force_keypad, v);
+    }
+    if(request->hasParam("ACLLVLCHANGED"))
+    {
+        aclLvlChanged = true;
+    }
+    if(request->hasParam("CONFPUB"))
+    {
+        bool v = isParameterTrue(request, "CONFPUB");
+        _preferences->putBool(preference_conf_info_enabled, v);
+    }
+    if(request->hasParam("CONFNHPUB"))
+    {
+        bool v = isParameterTrue(request, "CONFNHPUB");
+        if(_preferences->getBool(preference_publish_config, false) != v)
+        {
+            if(_preferences->getBool(preference_config_from_mqtt, false) && _preferences->getInt(preference_buffer_size, CHAR_BUFFER_SIZE) < 8192)
             {
-                _preferences->putBool(preference_lock_force_id, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putInt(preference_buffer_size, 8192);
             }
+            _preferences->putBool(preference_publish_config, v);
+
+            restartServicesReconnect = true;
         }
-        else if(key == "LCKFORCEKP")
+    }
+    if(request->hasParam("CONFNHCTRL"))
+    {
+        bool v = isParameterTrue(request, "CONFNHCTRL");
+        if(_preferences->getBool(preference_config_from_mqtt, false) != v)
         {
-            if(_preferences->getBool(preference_lock_force_keypad, false) != (value == "1"))
+            if(_preferences->getBool(preference_config_from_mqtt, false) && _preferences->getInt(preference_buffer_size, CHAR_BUFFER_SIZE) < 8192)
             {
-                _preferences->putBool(preference_lock_force_keypad, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putInt(preference_buffer_size, 8192);
             }
+            _preferences->putBool(preference_config_from_mqtt, v);
+
+            restartServicesReconnect = true;
         }
-        else if(key == "LCKFORCEDS")
+    }
+    if(request->hasParam("KPPUB"))
+    {
+        bool v = isParameterTrue(request, "KPPUB");
+        _preferences->putBool(preference_keypad_info_enabled, v);
+    }
+    if(request->hasParam("KPCODE"))
+    {
+        bool v = isParameterTrue(request, "KPCODE");
+        _preferences->putBool(preference_keypad_publish_code, v);
+    }
+    if(request->hasParam("KPCHECK"))
+    {
+        bool v = isParameterTrue(request, "KPCHECK");
+        _preferences->putBool(preference_keypad_check_code_enabled, v);
+    }
+    if(request->hasParam("KPENA"))
+    {
+        bool v = isParameterTrue(request, "KPENA");
+        if(_preferences->getBool(preference_keypad_control_enabled, false) != v)
         {
-            if(_preferences->getBool(preference_lock_force_doorsensor, false) != (value == "1"))
+            _preferences->putBool(preference_keypad_control_enabled, v);
+            restartServicesReconnect = true;
+        }
+    }
+    if(request->hasParam("TCPUB"))
+    {
+        bool v = isParameterTrue(request, "TCPUB");
+        _preferences->putBool(preference_timecontrol_info_enabled, v);
+    }
+    if(request->hasParam("AUTHPUB"))
+    {
+        bool v = isParameterTrue(request, "AUTHPUB");
+        _preferences->putBool(preference_auth_info_enabled, v);
+    }
+    if(request->hasParam("KPPER"))
+    {
+        bool v = isParameterTrue(request, "KPPER");
+        _preferences->putBool(preference_keypad_topic_per_entry, v);
+    }
+    if(request->hasParam("TCPER"))
+    {
+        bool v = isParameterTrue(request, "TCPER");
+        _preferences->putBool(preference_timecontrol_topic_per_entry, v);
+    }
+    if(request->hasParam("TCENA"))
+    {
+        bool v = isParameterTrue(request, "TCENA");
+        if(_preferences->getBool(preference_timecontrol_control_enabled, false) != v)
+        {
+            _preferences->putBool(preference_timecontrol_control_enabled, v);
+
+            restartServicesReconnect = true;
+        }
+    }
+    if(request->hasParam("AUTHPER"))
+    {
+        bool v = isParameterTrue(request, "AUTHPER");
+        _preferences->putBool(preference_auth_topic_per_entry, v);
+    }
+    if(request->hasParam("AUTHENA"))
+    {
+        bool v = isParameterTrue(request, "AUTHENA");
+        if(_preferences->getBool(preference_auth_control_enabled, false) != v)
+        {
+            _preferences->putBool(preference_auth_control_enabled, v);
+
+            restartServicesReconnect = true;
+        }
+    }
+    if(request->hasParam("PUBAUTH"))
+    {
+        bool v = isParameterTrue(request, "PUBAUTH");
+        _preferences->putBool(preference_publish_authdata, v);
+    }
+    if(request->hasParam("SAVELOGNUM"))
+    {
+        bool v = isParameterTrue(request, "SAVELOGNUM");
+        _preferences->putBool(preference_save_log_num, v);
+    }
+    if(request->hasParam("CREDDIGEST"))
+    {
+        value = request->getParam("CREDDIGEST")->value();
+        if(_preferences->getInt(preference_http_auth_type, 0) != value.toInt())
+        {
+            _preferences->putInt(preference_http_auth_type, value.toInt());
+
+            restartServicesNoReconnect = true;
+            clearSession = true;
+        }
+    }
+    if(request->hasParam("CREDTRUSTPROXY"))
+    {
+        value = request->getParam("CREDTRUSTPROXY")->value();
+        if(value != "*")
+        {
+            if(_preferences->getString(preference_bypass_proxy, "") != value)
             {
-                _preferences->putBool(preference_lock_force_doorsensor, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "OPFORCEID")
-        {
-            if(_preferences->getBool(preference_opener_force_id, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_opener_force_id, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "OPFORCEKP")
-        {
-            if(_preferences->getBool(preference_opener_force_keypad, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_opener_force_keypad, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "ACLLVLCHANGED")
-        {
-            aclLvlChanged = true;
-        }
-        else if(key == "CONFPUB")
-        {
-            if(_preferences->getBool(preference_conf_info_enabled, true) != (value == "1"))
-            {
-                _preferences->putBool(preference_conf_info_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "CONFNHPUB")
-        {
-            if(_preferences->getBool(preference_publish_config, false) != (value == "1"))
-            {
-                if(_preferences->getBool(preference_config_from_mqtt, false) && _preferences->getInt(preference_buffer_size, CHAR_BUFFER_SIZE) < 8192)
-                {
-                    _preferences->putInt(preference_buffer_size, 8192);
-                }
-                _preferences->putBool(preference_publish_config, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
-        }
-        else if(key == "CONFNHCTRL")
-        {
-            if(_preferences->getBool(preference_config_from_mqtt, false) != (value == "1"))
-            {
-                if(_preferences->getBool(preference_config_from_mqtt, false) && _preferences->getInt(preference_buffer_size, CHAR_BUFFER_SIZE) < 8192)
-                {
-                    _preferences->putInt(preference_buffer_size, 8192);
-                }
-                _preferences->putBool(preference_config_from_mqtt, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
-        }
-        else if(key == "KPPUB")
-        {
-            if(_preferences->getBool(preference_keypad_info_enabled, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_keypad_info_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "KPCODE")
-        {
-            if(_preferences->getBool(preference_keypad_publish_code, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_keypad_publish_code, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "KPCHECK")
-        {
-            if(_preferences->getBool(preference_keypad_check_code_enabled, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_keypad_check_code_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "KPENA")
-        {
-            if(_preferences->getBool(preference_keypad_control_enabled, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_keypad_control_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
-        }
-        else if(key == "TCPUB")
-        {
-            if(_preferences->getBool(preference_timecontrol_info_enabled, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_timecontrol_info_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "AUTHPUB")
-        {
-            if(_preferences->getBool(preference_auth_info_enabled, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_auth_info_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "KPPER")
-        {
-            if(_preferences->getBool(preference_keypad_topic_per_entry, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_keypad_topic_per_entry, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "TCPER")
-        {
-            if(_preferences->getBool(preference_timecontrol_topic_per_entry, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_timecontrol_topic_per_entry, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "TCENA")
-        {
-            if(_preferences->getBool(preference_timecontrol_control_enabled, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_timecontrol_control_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
-        }
-        else if(key == "AUTHPER")
-        {
-            if(_preferences->getBool(preference_auth_topic_per_entry, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_auth_topic_per_entry, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "AUTHENA")
-        {
-            if(_preferences->getBool(preference_auth_control_enabled, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_auth_control_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
-        }
-        else if(key == "PUBAUTH")
-        {
-            if(_preferences->getBool(preference_publish_authdata, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_publish_authdata, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "SAVELOGNUM")
-        {
-            if(_preferences->getBool(preference_save_log_num, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_save_log_num, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "CREDDIGEST")
-        {
-            if(_preferences->getInt(preference_http_auth_type, 0) != value.toInt())
-            {
-                _preferences->putInt(preference_http_auth_type, value.toInt());
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putString(preference_bypass_proxy, value);
                 restartServicesNoReconnect = true;
                 clearSession = true;
             }
         }
-        else if(key == "CREDTRUSTPROXY")
+    }
+    if(request->hasParam("ACLLCKLCK"))
+    {
+        bool v = isParameterTrue(request, "ACLLCKLCK");
+        aclPrefs[0] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLLCKUNLCK"))
+    {
+        bool v = isParameterTrue(request, "ACLLCKUNLCK");
+        aclPrefs[1] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLLCKUNLTCH"))
+    {
+        bool v = isParameterTrue(request, "ACLLCKUNLTCH");
+        aclPrefs[2] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLLCKLNG"))
+    {
+        bool v = isParameterTrue(request, "ACLLCKLNG");
+        aclPrefs[3] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLLCKLNGU"))
+    {
+        bool v = isParameterTrue(request, "ACLLCKLNGU");
+        aclPrefs[4] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLLCKFLLCK"))
+    {
+        bool v = isParameterTrue(request, "ACLLCKFLLCK");
+        aclPrefs[5] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLLCKFOB1"))
+    {
+        bool v = isParameterTrue(request, "ACLLCKFOB1");
+        aclPrefs[6] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLLCKFOB2"))
+    {
+        bool v = isParameterTrue(request, "ACLLCKFOB2");
+        aclPrefs[7] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLLCKFOB3"))
+    {
+        bool v = isParameterTrue(request, "ACLLCKFOB3");
+        aclPrefs[8] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLOPNUNLCK"))
+    {
+        bool v = isParameterTrue(request, "ACLOPNUNLCK");
+        aclPrefs[9] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLOPNLCK"))
+    {
+        bool v = isParameterTrue(request, "ACLOPNLCK");
+        aclPrefs[10] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLOPNUNLTCH"))
+    {
+        bool v = isParameterTrue(request, "ACLOPNUNLTCH");
+        aclPrefs[11] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLOPNUNLCKCM"))
+    {
+        bool v = isParameterTrue(request, "ACLOPNUNLCKCM");
+        aclPrefs[12] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLOPNLCKCM"))
+    {
+        bool v = isParameterTrue(request, "ACLOPNLCKCM");
+        aclPrefs[13] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLOPNFOB1"))
+    {
+        bool v = isParameterTrue(request, "ACLOPNFOB1");
+        aclPrefs[14] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLOPNFOB2"))
+    {
+        bool v = isParameterTrue(request, "ACLOPNFOB2");
+        aclPrefs[15] = v ? 1 : 0;
+    }
+    if(request->hasParam("ACLOPNFOB3"))
+    {
+        bool v = isParameterTrue(request, "ACLOPNFOB3");
+        aclPrefs[16] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKNAME"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKNAME");
+        basicLockConfigAclPrefs[0] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKLAT"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKLAT");
+        basicLockConfigAclPrefs[1] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKLONG"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKLONG");
+        basicLockConfigAclPrefs[2] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKAUNL"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKAUNL");
+        basicLockConfigAclPrefs[3] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKPRENA"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKPRENA");
+        basicLockConfigAclPrefs[4] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKBTENA"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKBTENA");
+        basicLockConfigAclPrefs[5] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKLEDENA"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKLEDENA");
+        basicLockConfigAclPrefs[6] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKLEDBR"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKLEDBR");
+        basicLockConfigAclPrefs[7] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKTZOFF"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKTZOFF");
+        basicLockConfigAclPrefs[8] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKDSTM"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKDSTM");
+        basicLockConfigAclPrefs[9] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKFOB1"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKFOB1");
+        basicLockConfigAclPrefs[10] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKFOB2"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKFOB2");
+        basicLockConfigAclPrefs[11] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKFOB3"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKFOB3");
+        basicLockConfigAclPrefs[12] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKSGLLCK"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKSGLLCK");
+        basicLockConfigAclPrefs[13] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKADVM"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKADVM");
+        basicLockConfigAclPrefs[14] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKTZID"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKTZID");
+        basicLockConfigAclPrefs[15] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKUPOD"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKUPOD");
+        advancedLockConfigAclPrefs[0] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKLPOD"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKLPOD");
+        advancedLockConfigAclPrefs[1] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKSLPOD"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKSLPOD");
+        advancedLockConfigAclPrefs[2] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKUTLTOD"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKUTLTOD");
+        advancedLockConfigAclPrefs[3] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKLNGT"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKLNGT");
+        advancedLockConfigAclPrefs[4] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKSBPA"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKSBPA");
+        advancedLockConfigAclPrefs[5] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKDBPA"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKDBPA");
+        advancedLockConfigAclPrefs[6] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKDC"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKDC");
+        advancedLockConfigAclPrefs[7] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKBATT"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKBATT");
+        advancedLockConfigAclPrefs[8] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKABTD"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKABTD");
+        advancedLockConfigAclPrefs[9] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKUNLD"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKUNLD");
+        advancedLockConfigAclPrefs[10] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKALT"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKALT");
+        advancedLockConfigAclPrefs[11] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKAUNLD"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKAUNLD");
+        advancedLockConfigAclPrefs[12] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKNMENA"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKNMENA");
+        advancedLockConfigAclPrefs[13] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKNMST"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKNMST");
+        advancedLockConfigAclPrefs[14] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKNMET"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKNMET");
+        advancedLockConfigAclPrefs[15] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKNMALENA"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKNMALENA");
+        advancedLockConfigAclPrefs[16] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKNMAULD"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKNMAULD");
+        advancedLockConfigAclPrefs[17] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKNMLOS"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKNMLOS");
+        advancedLockConfigAclPrefs[18] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKALENA"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKALENA");
+        advancedLockConfigAclPrefs[19] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKIALENA"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKIALENA");
+        advancedLockConfigAclPrefs[20] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKAUENA"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKAUENA");
+        advancedLockConfigAclPrefs[21] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKRBTNUKI"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKRBTNUKI");
+        advancedLockConfigAclPrefs[22] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKMTRSPD"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKMTRSPD");
+        advancedLockConfigAclPrefs[23] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKESSDNM"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKESSDNM");
+        advancedLockConfigAclPrefs[24] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFLCKRCBRTNUKI"))
+    {
+        bool v = isParameterTrue(request, "CONFLCKRCBRTNUKI");
+        advancedLockConfigAclPrefs[25] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNNAME"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNNAME");
+        basicOpenerConfigAclPrefs[0] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNLAT"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNLAT");
+        basicOpenerConfigAclPrefs[1] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNLONG"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNLONG");
+        basicOpenerConfigAclPrefs[2] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNPRENA"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNPRENA");
+        basicOpenerConfigAclPrefs[3] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNBTENA"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNBTENA");
+        basicOpenerConfigAclPrefs[4] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNLEDENA"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNLEDENA");
+        basicOpenerConfigAclPrefs[5] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNTZOFF"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNTZOFF");
+        basicOpenerConfigAclPrefs[6] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNDSTM"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNDSTM");
+        basicOpenerConfigAclPrefs[7] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNFOB1"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNFOB1");
+        basicOpenerConfigAclPrefs[8] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNFOB2"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNFOB2");
+        basicOpenerConfigAclPrefs[9] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNFOB3"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNFOB3");
+        basicOpenerConfigAclPrefs[10] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNOPM"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNOPM");
+        basicOpenerConfigAclPrefs[11] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNADVM"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNADVM");
+        basicOpenerConfigAclPrefs[12] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNTZID"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNTZID");
+        basicOpenerConfigAclPrefs[13] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNICID"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNICID");
+        advancedOpenerConfigAclPrefs[0] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNBUSMS"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNBUSMS");
+        advancedOpenerConfigAclPrefs[1] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNSCDUR"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNSCDUR");
+        advancedOpenerConfigAclPrefs[2] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNESD"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNESD");
+        advancedOpenerConfigAclPrefs[3] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNRESD"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNRESD");
+        advancedOpenerConfigAclPrefs[4] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNESDUR"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNESDUR");
+        advancedOpenerConfigAclPrefs[5] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNDRTOAR"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNDRTOAR");
+        advancedOpenerConfigAclPrefs[6] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNRTOT"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNRTOT");
+        advancedOpenerConfigAclPrefs[7] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNDRBSUP"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNDRBSUP");
+        advancedOpenerConfigAclPrefs[8] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNDRBSUPDUR"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNDRBSUPDUR");
+        advancedOpenerConfigAclPrefs[9] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNSRING"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNSRING");
+        advancedOpenerConfigAclPrefs[10] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNSOPN"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNSOPN");
+        advancedOpenerConfigAclPrefs[11] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNSRTO"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNSRTO");
+        advancedOpenerConfigAclPrefs[12] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNSCM"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNSCM");
+        advancedOpenerConfigAclPrefs[13] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNSCFRM"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNSCFRM");
+        advancedOpenerConfigAclPrefs[14] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNSLVL"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNSLVL");
+        advancedOpenerConfigAclPrefs[15] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNSBPA"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNSBPA");
+        advancedOpenerConfigAclPrefs[16] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNDBPA"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNDBPA");
+        advancedOpenerConfigAclPrefs[17] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNBATT"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNBATT");
+        advancedOpenerConfigAclPrefs[18] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNABTD"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNABTD");
+        advancedOpenerConfigAclPrefs[19] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNRBTNUKI"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNRBTNUKI");
+        advancedOpenerConfigAclPrefs[20] = v ? 1 : 0;
+    }
+    if(request->hasParam("CONFOPNRCBRTNUKI"))
+    {
+        bool v = isParameterTrue(request, "CONFOPNRCBRTNUKI");
+        advancedOpenerConfigAclPrefs[21] = v ? 1 : 0;
+    }
+    if(request->hasParam("REGAPP"))
+    {
+        bool v = isParameterTrue(request, "REGAPP");
+        _preferences->putBool(preference_register_as_app, v);
+    }
+    if(request->hasParam("REGAPPOPN"))
+    {
+        bool v = isParameterTrue(request, "REGAPPOPN");
+        _preferences->putBool(preference_register_opener_as_app, v);
+    }
+    if(request->hasParam("LOCKENA"))
+    {
+        bool v = isParameterTrue(request, "LOCKENA");
+        if(_preferences->getBool(preference_lock_enabled, true) != v)
         {
-            if(value != "*")
+            _preferences->putBool(preference_lock_enabled, v);
+            restartServicesReconnect = true;
+        }
+    }
+    if(request->hasParam("GEMINIENA"))
+    {
+        bool v = isParameterTrue(request, "GEMINIENA");
+        if(_preferences->getBool(preference_lock_gemini_enabled, false) != v)
+        {
+            _preferences->putBool(preference_lock_gemini_enabled, v);
+            if (v)
             {
-                if(_preferences->getString(preference_bypass_proxy, "") != value)
-                {
-                    _preferences->putString(preference_bypass_proxy, value);
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesNoReconnect = true;
-                    clearSession = true;
-                }
+                _preferences->putBool(preference_register_as_app, true);
+                _preferences->putBool(preference_lock_enabled, true);
+                _preferences->putBool(preference_official_hybrid_enabled, true);
+                _preferences->putBool(preference_official_hybrid_actions, true);
+            }
+            restartServicesNoReconnect = true;
+        }
+    }
+    if(request->hasParam("OPENA"))
+    {
+        bool v = isParameterTrue(request, "OPENA");
+        if(_preferences->getBool(preference_opener_enabled, false) != v)
+        {
+            _preferences->putBool(preference_opener_enabled, v);
+            restartServicesReconnect = true;
+        }
+    }
+    if(request->hasParam("CREDUSER"))
+    {
+        value = request->getParam("CREDUSER")->value();
+        if(value == "#")
+        {
+            clearCredentials = true;
+        }
+        else
+        {
+            if(_preferences->getString(preference_cred_user, "") != value)
+            {
+                _preferences->putString(preference_cred_user, value);
+                restartServicesNoReconnect = true;
+                clearSession = true;
             }
         }
-        else if(key == "ACLLCKLCK")
-        {
-            aclPrefs[0] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLLCKUNLCK")
-        {
-            aclPrefs[1] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLLCKUNLTCH")
-        {
-            aclPrefs[2] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLLCKLNG")
-        {
-            aclPrefs[3] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLLCKLNGU")
-        {
-            aclPrefs[4] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLLCKFLLCK")
-        {
-            aclPrefs[5] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLLCKFOB1")
-        {
-            aclPrefs[6] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLLCKFOB2")
-        {
-            aclPrefs[7] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLLCKFOB3")
-        {
-            aclPrefs[8] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLOPNUNLCK")
-        {
-            aclPrefs[9] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLOPNLCK")
-        {
-            aclPrefs[10] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLOPNUNLTCH")
-        {
-            aclPrefs[11] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLOPNUNLCKCM")
-        {
-            aclPrefs[12] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLOPNLCKCM")
-        {
-            aclPrefs[13] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLOPNFOB1")
-        {
-            aclPrefs[14] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLOPNFOB2")
-        {
-            aclPrefs[15] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "ACLOPNFOB3")
-        {
-            aclPrefs[16] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKNAME")
-        {
-            basicLockConfigAclPrefs[0] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKLAT")
-        {
-            basicLockConfigAclPrefs[1] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKLONG")
-        {
-            basicLockConfigAclPrefs[2] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKAUNL")
-        {
-            basicLockConfigAclPrefs[3] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKPRENA")
-        {
-            basicLockConfigAclPrefs[4] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKBTENA")
-        {
-            basicLockConfigAclPrefs[5] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKLEDENA")
-        {
-            basicLockConfigAclPrefs[6] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKLEDBR")
-        {
-            basicLockConfigAclPrefs[7] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKTZOFF")
-        {
-            basicLockConfigAclPrefs[8] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKDSTM")
-        {
-            basicLockConfigAclPrefs[9] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKFOB1")
-        {
-            basicLockConfigAclPrefs[10] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKFOB2")
-        {
-            basicLockConfigAclPrefs[11] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKFOB3")
-        {
-            basicLockConfigAclPrefs[12] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKSGLLCK")
-        {
-            basicLockConfigAclPrefs[13] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKADVM")
-        {
-            basicLockConfigAclPrefs[14] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKTZID")
-        {
-            basicLockConfigAclPrefs[15] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKUPOD")
-        {
-            advancedLockConfigAclPrefs[0] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKLPOD")
-        {
-            advancedLockConfigAclPrefs[1] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKSLPOD")
-        {
-            advancedLockConfigAclPrefs[2] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKUTLTOD")
-        {
-            advancedLockConfigAclPrefs[3] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKLNGT")
-        {
-            advancedLockConfigAclPrefs[4] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKSBPA")
-        {
-            advancedLockConfigAclPrefs[5] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKDBPA")
-        {
-            advancedLockConfigAclPrefs[6] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKDC")
-        {
-            advancedLockConfigAclPrefs[7] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKBATT")
-        {
-            advancedLockConfigAclPrefs[8] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKABTD")
-        {
-            advancedLockConfigAclPrefs[9] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKUNLD")
-        {
-            advancedLockConfigAclPrefs[10] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKALT")
-        {
-            advancedLockConfigAclPrefs[11] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKAUNLD")
-        {
-            advancedLockConfigAclPrefs[12] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKNMENA")
-        {
-            advancedLockConfigAclPrefs[13] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKNMST")
-        {
-            advancedLockConfigAclPrefs[14] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKNMET")
-        {
-            advancedLockConfigAclPrefs[15] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKNMALENA")
-        {
-            advancedLockConfigAclPrefs[16] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKNMAULD")
-        {
-            advancedLockConfigAclPrefs[17] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKNMLOS")
-        {
-            advancedLockConfigAclPrefs[18] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKALENA")
-        {
-            advancedLockConfigAclPrefs[19] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKIALENA")
-        {
-            advancedLockConfigAclPrefs[20] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKAUENA")
-        {
-            advancedLockConfigAclPrefs[21] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKRBTNUKI")
-        {
-            advancedLockConfigAclPrefs[22] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKMTRSPD")
-        {
-            advancedLockConfigAclPrefs[23] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKESSDNM")
-        {
-            advancedLockConfigAclPrefs[24] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFLCKRCBRTNUKI")
-        {
-            advancedLockConfigAclPrefs[25] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNNAME")
-        {
-            basicOpenerConfigAclPrefs[0] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNLAT")
-        {
-            basicOpenerConfigAclPrefs[1] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNLONG")
-        {
-            basicOpenerConfigAclPrefs[2] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNPRENA")
-        {
-            basicOpenerConfigAclPrefs[3] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNBTENA")
-        {
-            basicOpenerConfigAclPrefs[4] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNLEDENA")
-        {
-            basicOpenerConfigAclPrefs[5] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNTZOFF")
-        {
-            basicOpenerConfigAclPrefs[6] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNDSTM")
-        {
-            basicOpenerConfigAclPrefs[7] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNFOB1")
-        {
-            basicOpenerConfigAclPrefs[8] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNFOB2")
-        {
-            basicOpenerConfigAclPrefs[9] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNFOB3")
-        {
-            basicOpenerConfigAclPrefs[10] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNOPM")
-        {
-            basicOpenerConfigAclPrefs[11] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNADVM")
-        {
-            basicOpenerConfigAclPrefs[12] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNTZID")
-        {
-            basicOpenerConfigAclPrefs[13] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNICID")
-        {
-            advancedOpenerConfigAclPrefs[0] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNBUSMS")
-        {
-            advancedOpenerConfigAclPrefs[1] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNSCDUR")
-        {
-            advancedOpenerConfigAclPrefs[2] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNESD")
-        {
-            advancedOpenerConfigAclPrefs[3] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNRESD")
-        {
-            advancedOpenerConfigAclPrefs[4] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNESDUR")
-        {
-            advancedOpenerConfigAclPrefs[5] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNDRTOAR")
-        {
-            advancedOpenerConfigAclPrefs[6] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNRTOT")
-        {
-            advancedOpenerConfigAclPrefs[7] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNDRBSUP")
-        {
-            advancedOpenerConfigAclPrefs[8] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNDRBSUPDUR")
-        {
-            advancedOpenerConfigAclPrefs[9] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNSRING")
-        {
-            advancedOpenerConfigAclPrefs[10] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNSOPN")
-        {
-            advancedOpenerConfigAclPrefs[11] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNSRTO")
-        {
-            advancedOpenerConfigAclPrefs[12] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNSCM")
-        {
-            advancedOpenerConfigAclPrefs[13] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNSCFRM")
-        {
-            advancedOpenerConfigAclPrefs[14] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNSLVL")
-        {
-            advancedOpenerConfigAclPrefs[15] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNSBPA")
-        {
-            advancedOpenerConfigAclPrefs[16] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNDBPA")
-        {
-            advancedOpenerConfigAclPrefs[17] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNBATT")
-        {
-            advancedOpenerConfigAclPrefs[18] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNABTD")
-        {
-            advancedOpenerConfigAclPrefs[19] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNRBTNUKI")
-        {
-            advancedOpenerConfigAclPrefs[20] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "CONFOPNRCBRTNUKI")
-        {
-            advancedOpenerConfigAclPrefs[21] = ((value == "1") ? 1 : 0);
-        }
-        else if(key == "REGAPP")
-        {
-            if(_preferences->getBool(preference_register_as_app, false) != (value == "1"))
+    }
+    if(request->hasParam("CREDPASS"))
+    {
+        pass1 = request->getParam("CREDPASS")->value();
+    }
+    if(request->hasParam("CREDPASSRE"))
+    {
+        pass2 = request->getParam("CREDPASSRE")->value();
+    }
+    if(request->hasParam("TOTPENA"))
+    {
+        _preferences->putBool(preference_totp_enabled, isParameterTrue(request, "TOTPENA"));
+    }
+    if(request->hasParam("CREDTOTP"))
+    {
+        value = request->getParam("CREDTOTP")->value();
+        if(value != "*")
+        {
+            if(_preferences->getString(preference_totp_secret, "") != value)
             {
-                _preferences->putBool(preference_register_as_app, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putString(preference_totp_secret, value);
+                restartServicesNoReconnect = true;
+                clearSession = true;
+                newMFA = true;
+                _importExport->_sessionsOpts[request->client()->localIP().toString() + "totp"] = true;
             }
         }
-        else if(key == "REGAPPOPN")
+    }
+    if(request->hasParam("CREDBYPASS"))
+    {
+        value = request->getParam("CREDBYPASS")->value();
+        if(value != "*")
         {
-            if(_preferences->getBool(preference_register_opener_as_app, false) != (value == "1"))
+            if(_preferences->getString(preference_bypass_secret, "") != value)
             {
-                _preferences->putBool(preference_register_opener_as_app, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-            }
-        }
-        else if(key == "LOCKENA")
-        {
-            if(_preferences->getBool(preference_lock_enabled, true) != (value == "1"))
-            {
-                _preferences->putBool(preference_lock_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
-            }
-        }
-        else if(key == "GEMINIENA")
-        {
-            if(_preferences->getBool(preference_lock_gemini_enabled, false) != (value == "1"))
-            {
-                _preferences->putBool(preference_lock_gemini_enabled, (value == "1"));
-                if (value == "1")
-                {
-                    _preferences->putBool(preference_register_as_app, true);
-                    _preferences->putBool(preference_lock_enabled, true);
-                    _preferences->putBool(preference_official_hybrid_enabled, true);
-                    _preferences->putBool(preference_official_hybrid_actions, true);
-                }
-                Log->print("Setting changed: ");
-                Log->println(key);
+                _preferences->putString(preference_bypass_secret, value);
                 restartServicesNoReconnect = true;
             }
         }
-        else if(key == "OPENA")
+    }
+    if(request->hasParam("CREDADMIN"))
+    {
+        value = request->getParam("CREDADMIN")->value();
+        if(value != "*")
         {
-            if(_preferences->getBool(preference_opener_enabled, false) != (value == "1"))
+            if(_preferences->getString(preference_admin_secret, "") != value)
             {
-                _preferences->putBool(preference_opener_enabled, (value == "1"));
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesReconnect = true;
+                _preferences->putString(preference_admin_secret, value);
             }
         }
-        else if(key == "CREDUSER")
+    }
+    if(request->hasParam("NUKIPIN") && _nuki != nullptr)
+    {
+        value = request->getParam("NUKIPIN")->value();
+        if(value == "#")
         {
-            if(value == "#")
+            if (_preferences->getBool(preference_lock_gemini_enabled, false))
             {
-                clearCredentials = true;
+                message = "Nuki Lock Ultra/Go/5th gen PIN cleared";
+                _nuki->setUltraPin(0xffffffff);
+                _preferences->putInt(preference_lock_gemini_pin, 0);
             }
             else
             {
-                if(_preferences->getString(preference_cred_user, "") != value)
+                message = "Nuki Lock PIN cleared";
+                _nuki->setPin(0xffff);
+            }
+            restartServicesNoReconnect = true;
+        }
+        else
+        {
+            if (_preferences->getBool(preference_lock_gemini_enabled, false))
+            {
+                if(_nuki->getUltraPin() != value.toInt())
                 {
-                    _preferences->putString(preference_cred_user, value);
-                    Log->print("Setting changed: ");
-                    Log->println(key);
+                    message = "Nuki Lock Ultra/Go/5th gen PIN saved";
+                    _nuki->setUltraPin(value.toInt());
+                    _preferences->putInt(preference_lock_gemini_pin, value.toInt());
                     restartServicesNoReconnect = true;
-                    clearSession = true;
                 }
             }
-        }
-        else if(key == "CREDPASS")
-        {
-            pass1 = value;
-        }
-        else if(key == "CREDPASSRE")
-        {
-            pass2 = value;
-        }
-        else if(key == "CREDTOTP")
-        {
-            if(value != "*")
+            else
             {
-                if(_preferences->getString(preference_totp_secret, "") != value)
+                if(_nuki->getPin() != value.toInt())
                 {
-                    _preferences->putString(preference_totp_secret, value);
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesNoReconnect = true;
-                    clearSession = true;
-                    newMFA = true;
-                    _importExport->_sessionsOpts[request->client()->localIP().toString() + "totp"] = true;
-                }
-            }
-        }
-        else if(key == "CREDBYPASS")
-        {
-            if(value != "*")
-            {
-                if(_preferences->getString(preference_bypass_secret, "") != value)
-                {
-                    _preferences->putString(preference_bypass_secret, value);
-                    Log->print("Setting changed: ");
-                    Log->println(key);
+                    message = "Nuki Lock PIN saved";
+                    _nuki->setPin(value.toInt());
                     restartServicesNoReconnect = true;
                 }
             }
         }
-        else if(key == "CREDADMIN")
+    }
+    if(request->hasParam("NUKIOPPIN") && _nukiOpener != nullptr)
+    {
+        value = request->getParam("NUKIOPPIN")->value();
+        if(value == "#")
         {
-            if(value != "*")
-            {
-                if(_preferences->getString(preference_admin_secret, "") != value)
-                {
-                    _preferences->putString(preference_admin_secret, value);
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                }
-            }
+            message = "Nuki Opener PIN cleared";
+            _nukiOpener->setPin(0xffff);
+            restartServicesNoReconnect = true;
         }
-        else if(key == "NUKIPIN" && _nuki != nullptr)
+        else
         {
-            if(value == "#")
+            if(_nukiOpener->getPin() != value.toInt())
             {
-                if (_preferences->getBool(preference_lock_gemini_enabled, false))
-                {
-                    message = "Nuki Lock Ultra/Go/5th gen PIN cleared";
-                    _nuki->setUltraPin(0xffffffff);
-                    _preferences->putInt(preference_lock_gemini_pin, 0);
-                }
-                else
-                {
-                    message = "Nuki Lock PIN cleared";
-                    _nuki->setPin(0xffff);
-                }
-                Log->print("Setting changed: ");
-                Log->println(key);
+                message = "Nuki Opener PIN saved";
+                _nukiOpener->setPin(value.toInt());
                 restartServicesNoReconnect = true;
             }
-            else
+        }
+    }
+    if(request->hasParam( "LCKMANPAIR") && (value == "1"))
+    {
+        manPairLck = true;
+    }
+    if(request->hasParam("OPNMANPAIR") && (value == "1"))
+    {
+        manPairOpn = true;
+    }
+    if(request->hasParam("LCKBLEADDR"))
+    {
+        value = request->getParam("LCKBLEADDR")->value();
+        if(value.length() == 12) for(int i=0; i<value.length(); i+=2)
             {
-                if (_preferences->getBool(preference_lock_gemini_enabled, false))
-                {
-                    if(_nuki->getUltraPin() != value.toInt())
-                    {
-                        message = "Nuki Lock Ultra/Go/5th gen PIN saved";
-                        _nuki->setUltraPin(value.toInt());
-                        _preferences->putInt(preference_lock_gemini_pin, value.toInt());
-                        Log->print("Setting changed: ");
-                        Log->println(key);
-                        restartServicesNoReconnect = true;
-                    }
-                }
-                else
-                {
-                    if(_nuki->getPin() != value.toInt())
-                    {
-                        message = "Nuki Lock PIN saved";
-                        _nuki->setPin(value.toInt());
-                        Log->print("Setting changed: ");
-                        Log->println(key);
-                        restartServicesNoReconnect = true;
-                    }
-                }
+                currentBleAddress[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
             }
-        }
-        else if(key == "NUKIOPPIN" && _nukiOpener != nullptr)
+    }
+    if(request->hasParam("LCKSECRETK"))
+    {
+        value = request->getParam("LCKSECRETK")->value();
+        if(value.length() == 64) for(int i=0; i<value.length(); i+=2)
         {
-            if(value == "#")
-            {
-                message = "Nuki Opener PIN cleared";
-                _nukiOpener->setPin(0xffff);
-                Log->print("Setting changed: ");
-                Log->println(key);
-                restartServicesNoReconnect = true;
-            }
-            else
-            {
-                if(_nukiOpener->getPin() != value.toInt())
-                {
-                    message = "Nuki Opener PIN saved";
-                    _nukiOpener->setPin(value.toInt());
-                    Log->print("Setting changed: ");
-                    Log->println(key);
-                    restartServicesNoReconnect = true;
-                }
-            }
+            secretKeyK[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
         }
-        else if(key == "LCKMANPAIR" && (value == "1"))
+    }
+    if(request->hasParam("LCKAUTHID"))
+    {
+        value = request->getParam("LCKAUTHID")->value();
+        if(value.length() == 8) for(int i=0; i<value.length(); i+=2)
         {
-            manPairLck = true;
+            authorizationId[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
         }
-        else if(key == "OPNMANPAIR" && (value == "1"))
+    }
+    else if(request->hasParam("LCKISULTRA") && (value == "1"))
+    {
+        isUltra = true;
+    }
+    if(request->hasParam("OPNBLEADDR"))
+    {
+        value = request->getParam("OPNBLEADDR")->value();
+        if(value.length() == 12) for(int i=0; i<value.length(); i+=2)
         {
-            manPairOpn = true;
+            currentBleAddressOpn[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
         }
-        else if(key == "LCKBLEADDR")
+    }
+    if(request->hasParam("OPNSECRETK"))
+    {
+        value = request->getParam("OPNSECRETK")->value();
+        if(value.length() == 64) for(int i=0; i<value.length(); i+=2)
         {
-            if(value.length() == 12) for(int i=0; i<value.length(); i+=2)
-                {
-                    currentBleAddress[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-                }
+            secretKeyKOpn[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
         }
-        else if(key == "LCKSECRETK")
+    }
+    if(request->hasParam("OPNAUTHID"))
+    {
+        value = request->getParam("OPNAUTHID")->value();
+        if(value.length() == 8) for(int i=0; i<value.length(); i+=2)
         {
-            if(value.length() == 64) for(int i=0; i<value.length(); i+=2)
-                {
-                    secretKeyK[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-                }
-        }
-        else if(key == "LCKAUTHID")
-        {
-            if(value.length() == 8) for(int i=0; i<value.length(); i+=2)
-                {
-                    authorizationId[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-                }
-        }
-        else if(key == "LCKISULTRA" && (value == "1"))
-        {
-            isUltra = true;
-        }
-        else if(key == "OPNBLEADDR")
-        {
-            if(value.length() == 12) for(int i=0; i<value.length(); i+=2)
-                {
-                    currentBleAddressOpn[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-                }
-        }
-        else if(key == "OPNSECRETK")
-        {
-            if(value.length() == 64) for(int i=0; i<value.length(); i+=2)
-                {
-                    secretKeyKOpn[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-                }
-        }
-        else if(key == "OPNAUTHID")
-        {
-            if(value.length() == 8) for(int i=0; i<value.length(); i+=2)
-                {
-                    authorizationIdOpn[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-                }
+            authorizationIdOpn[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
         }
     }
 
@@ -5044,7 +4856,7 @@ bool WebCfgServer::processArgs(PsychicRequest *request, PsychicResponse* resp, S
 
     if(clearSession)
     {
-        clearSessions();
+        _sessionProvider->clearSessions();
     }
 
     if(newMFA)
@@ -5059,12 +4871,12 @@ bool WebCfgServer::processArgs(PsychicRequest *request, PsychicResponse* resp, S
     }
     else if (restartServicesReconnect)
     {
-        message = "Configuration saved, restart services required to apply some settings";
+        message = "Configuration saved, reboot required to apply some settings";
         _restartServicesRequired = 2;
     }
     else if (restartServicesNoReconnect)
     {
-        message = "Configuration saved, restart services required to apply some settings";
+        message = "Configuration saved, reboot required to apply some settings";
         _restartServicesRequired = 1;
     }
     else
@@ -5090,27 +4902,23 @@ bool WebCfgServer::processArgs(PsychicRequest *request, PsychicResponse* resp, S
 bool WebCfgServer::processImport(PsychicRequest *request, PsychicResponse* resp, String& message)
 {
     bool configChanged = false;
-    int params = request->params();
 
-    for(int index = 0; index < params; index++)
+    if(request->hasParam("importjson"))
     {
-        const PsychicWebParameter* p = request->getParam(index);
-        if(p->name() == "importjson")
+        const PsychicWebParameter* p = request->getParam("importjson");
+        JsonDocument doc;
+
+        DeserializationError error = deserializeJson(doc, p->value());
+        if (error)
         {
-            JsonDocument doc;
-
-            DeserializationError error = deserializeJson(doc, p->value());
-            if (error)
-            {
-                Log->println("Invalid JSON for import");
-                message = "Invalid JSON, config not changed";
-                return configChanged;
-            }
-
-            _importExport->importJson(doc);
-
-            configChanged = true;
+            Log->println("Invalid JSON for import");
+            message = "Invalid JSON, config not changed";
+            return configChanged;
         }
+
+        _importExport->importJson(doc);
+
+        configChanged = true;
     }
 
     if(configChanged)
@@ -5128,7 +4936,6 @@ bool WebCfgServer::processImport(PsychicRequest *request, PsychicResponse* resp,
 
 void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* resp)
 {
-    int params = request->params();
     std::vector<PinEntry> pinConfiguration;
     int ws2812Pin = -1;
     int ws2812Brightness = _preferences->getInt(preference_ws2812_brightness, 32);
@@ -5147,121 +4954,63 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
     Ws2812StatusLed::loadEffects(_preferences, ws2812Effects);
     Ws2812StatusLed::loadBrightnesses(_preferences, ws2812Brightnesses, ws2812Brightness);
 
-    for(int index = 0; index < params; index++)
+    if(request->hasParam("RETGPIO"))
     {
-        const PsychicWebParameter* p = request->getParam(index);
-
-        if(p->name() == "RETGPIO")
+        _preferences->putBool(preference_retain_gpio, isParameterTrue(request, "RETGPIO"));
+    }
+    if(request->hasParam("WSBRIGHT"))
+    {
+        ws2812Brightness = constrain(request->getParam("WSBRIGHT")->value().toInt(), 1L, 255L);
+    }
+    for(int trigger = 0; trigger < WS2812_TRIGGER_COUNT; trigger++)
+    {
+        String brightnessKey = "WSBR" + String(trigger);
+        String effectKey = "WSFX" + String(trigger);
+        if(request->hasParam(brightnessKey.c_str()))
         {
-            if(_preferences->getBool(preference_retain_gpio, false) != (p->value() == "1"))
-            {
-                _preferences->putBool(preference_retain_gpio, (p->value() == "1"));
-            }
+            ws2812Brightnesses[trigger] = constrain(request->getParam(brightnessKey.c_str())->value().toInt(), 1L, 255L);
         }
-        else if(p->name() == "WSBRIGHT")
+        if(request->hasParam(effectKey.c_str()))
         {
-            ws2812Brightness = p->value().toInt();
-            if(ws2812Brightness < 1)
-            {
-                ws2812Brightness = 1;
-            }
-            else if(ws2812Brightness > 255)
-            {
-                ws2812Brightness = 255;
-            }
-        }
-        else if(p->name().startsWith("WSBR"))
-        {
-            int trigger = p->name().substring(4).toInt();
-            int brightness = p->value().toInt();
-            if(brightness < 1)
-            {
-                brightness = 1;
-            }
-            else if(brightness > 255)
-            {
-                brightness = 255;
-            }
-            if(trigger >= 0 && trigger < WS2812_TRIGGER_COUNT)
-            {
-                ws2812Brightnesses[trigger] = static_cast<uint8_t>(brightness);
-            }
-        }
-        else if(p->name().startsWith("WSFX"))
-        {
-            int trigger = p->name().substring(4).toInt();
-            int effect = p->value().toInt();
-            if(trigger >= 0 && trigger < WS2812_TRIGGER_COUNT && effect >= 0 && effect < WS2812_EFFECT_COUNT)
+            int effect = request->getParam(effectKey.c_str())->value().toInt();
+            if(effect >= 0 && effect < WS2812_EFFECT_COUNT)
             {
                 ws2812Effects[trigger] = static_cast<Ws2812Effect>(effect);
             }
         }
-        else if(p->name() == "WSTEST")
+    }
+    if(request->hasParam("SSDENA")) ssd1306Enabled = isParameterTrue(request, "SSDENA");
+    if(request->hasParam("SSDSDA")) ssd1306Sda = request->getParam("SSDSDA")->value().toInt();
+    if(request->hasParam("SSDSCL")) ssd1306Scl = request->getParam("SSDSCL")->value().toInt();
+    if(request->hasParam("SSDADDR")) ssd1306Address = request->getParam("SSDADDR")->value().toInt();
+    if(ssd1306Address < 1 || ssd1306Address > 127) ssd1306Address = 60;
+    if(request->hasParam("SSD2ENA")) ssd1306SecondEnabled = isParameterTrue(request, "SSD2ENA");
+    if(request->hasParam("SSD2SDA")) ssd1306SecondSda = request->getParam("SSD2SDA")->value().toInt();
+    if(request->hasParam("SSD2SCL")) ssd1306SecondScl = request->getParam("SSD2SCL")->value().toInt();
+    if(request->hasParam("SSD2ADDR")) ssd1306SecondAddress = request->getParam("SSD2ADDR")->value().toInt();
+    if(ssd1306SecondAddress < 1 || ssd1306SecondAddress > 127) ssd1306SecondAddress = 60;
+    testWs2812 = request->hasParam("WSTEST");
+    testSsd1306 = request->hasParam("SSDTEST");
+
+    const auto& roles = _gpio->getAllRoles();
+    for(const auto pin : _gpio->availablePins())
+    {
+        String gpio = String(pin);
+        if(!request->hasParam(gpio.c_str())) continue;
+        PinRole role = static_cast<PinRole>(request->getParam(gpio.c_str())->value().toInt());
+        if(std::find(roles.begin(), roles.end(), role) == roles.end()) continue;
+        if(role == PinRole::Ws2812Data)
         {
-            testWs2812 = true;
+            // A single LED data output is supported.
+            if(ws2812Pin >= 0) continue;
+            ws2812Pin = pin;
         }
-        else if(p->name() == "SSDENA")
+        if(role != PinRole::Disabled && role != PinRole::Ssd1306I2c)
         {
-            ssd1306Enabled = p->value() == "1";
-        }
-        else if(p->name() == "SSDSDA")
-        {
-            ssd1306Sda = p->value().toInt();
-        }
-        else if(p->name() == "SSDSCL")
-        {
-            ssd1306Scl = p->value().toInt();
-        }
-        else if(p->name() == "SSDADDR")
-        {
-            ssd1306Address = p->value().toInt();
-            if(ssd1306Address < 1 || ssd1306Address > 127)
-            {
-                ssd1306Address = 60;
-            }
-        }
-        else if(p->name() == "SSD2ENA")
-        {
-            ssd1306SecondEnabled = p->value() == "1";
-        }
-        else if(p->name() == "SSD2SDA")
-        {
-            ssd1306SecondSda = p->value().toInt();
-        }
-        else if(p->name() == "SSD2SCL")
-        {
-            ssd1306SecondScl = p->value().toInt();
-        }
-        else if(p->name() == "SSD2ADDR")
-        {
-            ssd1306SecondAddress = p->value().toInt();
-            if(ssd1306SecondAddress < 1 || ssd1306SecondAddress > 127)
-            {
-                ssd1306SecondAddress = 60;
-            }
-        }
-        else if(p->name() == "SSDTEST")
-        {
-            testSsd1306 = true;
-        }
-        else
-        {
-            PinRole role = (PinRole)p->value().toInt();
-            if(role == PinRole::Ws2812Data)
-            {
-                ws2812Pin = p->name().toInt();
-                PinEntry entry;
-                entry.pin = ws2812Pin;
-                entry.role = role;
-                pinConfiguration.push_back(entry);
-            }
-            else if(role != PinRole::Disabled && role != PinRole::Ssd1306I2c)
-            {
-                PinEntry entry;
-                entry.pin = p->name().toInt();
-                entry.role = role;
-                pinConfiguration.push_back(entry);
-            }
+            PinEntry entry;
+            entry.pin = pin;
+            entry.role = role;
+            pinConfiguration.push_back(entry);
         }
     }
 
@@ -5351,11 +5100,11 @@ esp_err_t WebCfgServer::buildHtml(PsychicRequest *request, PsychicResponse* resp
     buildHtmlHeader(&response, header);
     if(_rebootRequired)
     {
-        response.print("<table><tbody><tr><td colspan=\"2\" style=\"border: 0; color: red; font-size: 32px; font-weight: bold; text-align: center;\">REBOOT REQUIRED TO APPLY SOME SETTINGS</td></tr></tbody></table>");
+        response.print("<table><tbody><tr><td colspan=\"2\" style=\"border: 0; color: red; font-size: 32px; font-weight: bold; text-align: center;\">REBOOT REQUIRED TO APPLY SETTINGS</td></tr></tbody></table>");
     }
     if(_restartServicesRequired > 0)
     {
-        response.print("<table><tbody><tr><td colspan=\"2\" style=\"border: 0; color: red; font-size: 32px; font-weight: bold; text-align: center;\">RESTART SERVICES REQUIRED TO APPLY SOME SETTINGS</td></tr></tbody></table>");
+        response.print("<table><tbody><tr><td colspan=\"2\" style=\"border: 0; color: red; font-size: 32px; font-weight: bold; text-align: center;\">REBOOT REQUIRED TO APPLY SETTINGS</td></tr></tbody></table>");
     }
 #ifdef DEBUG_NUKIHUB
     response.print("<table><tbody><tr><td colspan=\"2\" style=\"border: 0; color: red; font-size: 32px; font-weight: bold; text-align: center;\">RUNNING DEBUG BUILD, SWITCH TO RELEASE BUILD ASAP</td></tr></tbody></table>");
@@ -5440,8 +5189,10 @@ esp_err_t WebCfgServer::buildHtml(PsychicRequest *request, PsychicResponse* resp
     buildNavigationMenuEntry(&response, "Info page", "/get?page=info");
     String rebootUrl = "/get?page=reboot&CONFIRMTOKEN=" + _confirmCode;
     buildNavigationMenuEntry(&response, "Reboot Nuki Hub", rebootUrl.c_str());
+/*
     String restartServicesUrl = "/get?page=restartservices&CONFIRMTOKEN=" + _confirmCode;
     buildNavigationMenuEntry(&response, "Restart Services", restartServicesUrl.c_str());
+*/
     if (_preferences->getInt(preference_http_auth_type, 0) == 2)
     {
         buildNavigationMenuEntry(&response, "Logout", "/get?page=logout");
@@ -5502,6 +5253,7 @@ esp_err_t WebCfgServer::buildCredHtml(PsychicRequest *request, PsychicResponse* 
     printInputField(&response, "DUOIKEY", "Duo integration key", "*", 255, "", true, false);
     printInputField(&response, "DUOSKEY", "Duo secret key", "*", 255, "", true, false);
     printInputField(&response, "DUOUSER", "Duo user", "*", 255, "", true, false);
+    printCheckBox(&response, "TOTPENA", "TOTP authentication enabled", _preferences->getBool(preference_totp_enabled, false), "");
     printInputField(&response, "CREDTOTP", "TOTP Secret Key", "*", 16, "", true, false);
     response.print("<tr id=\"totpgentr\" ><td><input type=\"button\" id=\"totpgen\" onclick=\"document.getElementsByName('CREDTOTP')[0].type='text'; document.getElementsByName('CREDTOTP')[0].value='");
     response.print(randomstr);
@@ -5912,7 +5664,7 @@ esp_err_t WebCfgServer::buildAdvancedConfigHtml(PsychicRequest *request, Psychic
     response.print(_preferences->getBool(preference_enable_bootloop_reset, false) ? "Enabled" : "Disabled");
     response.print("</td></tr>");
     printCheckBox(&response, "DISNTWNOCON", "Disable Network if not connected within 60s", _preferences->getBool(preference_disable_network_not_connected, false), "");
-    printCheckBox(&response, "WEBLOG", "Enable WebSerial logging", _preferences->getBool(preference_force_hosted_update, false), "");    
+    printCheckBox(&response, "WEBLOG", "Enable WebSerial logging", _preferences->getBool(preference_force_hosted_update, false), "");
     printCheckBox(&response, "FRCHSTUPD", "Force slave Hosted update on next boot", _preferences->getBool(preference_webserial_enabled), "");
     printCheckBox(&response, "BTLPRST", "Enable Bootloop prevention (Try to reset these settings to default on bootloop)", true, "");
     printInputField(&response, "BUFFSIZE", "Char buffer size (min 4096, max 65536)", _preferences->getInt(preference_buffer_size, CHAR_BUFFER_SIZE), 6, "");
@@ -6123,7 +5875,7 @@ esp_err_t WebCfgServer::buildAccLvlHtml(PsychicRequest *request, PsychicResponse
     printCheckBox(&response, "AUTHPER", "Publish a topic per authorization entry and create HA sensor", _preferences->getBool(preference_auth_topic_per_entry), "");
     printCheckBox(&response, "AUTHENA", "Modify and delete authorization entries", _preferences->getBool(preference_auth_control_enabled), "");
     printCheckBox(&response, "PUBAUTH", "Publish authorization log", _preferences->getBool(preference_publish_authdata), "");
-    printCheckBox(&response, "SAVELOGNUM", "Save auth log number to flash", _preferences->getBool(preference_save_log_num), "");    
+    printCheckBox(&response, "SAVELOGNUM", "Save auth log number to flash", _preferences->getBool(preference_save_log_num), "");
     response.print("</table><br>");
     response.print("<br><input type=\"submit\" name=\"submit\" value=\"Save\">");
 
@@ -6201,7 +5953,7 @@ esp_err_t WebCfgServer::buildAccLvlHtml(PsychicRequest *request, PsychicResponse
         printCheckBox(&response, "CONFLCKRBTNUKI", "Reboot Nuki", ((int)advancedLockConfigAclPrefs[22] == 1), "chk_config_lock");
         printCheckBox(&response, "CONFLCKMTRSPD", "Motor speed", ((int)advancedLockConfigAclPrefs[23] == 1), "chk_config_lock");
         printCheckBox(&response, "CONFLCKESSDNM", "Enable slow speed during nightmode", ((int)advancedLockConfigAclPrefs[24] == 1), "chk_config_lock");
-        printCheckBox(&response, "CONFLCKRCBRTNUKI", "Recalibrate Nuki", ((int)advancedLockConfigAclPrefs[25] == 1), "chk_config_lock");        
+        printCheckBox(&response, "CONFLCKRCBRTNUKI", "Recalibrate Nuki", ((int)advancedLockConfigAclPrefs[25] == 1), "chk_config_lock");
         response.print("</table><br>");
         response.print("<br><input type=\"submit\" name=\"submit\" value=\"Save\">");
     }
@@ -7315,7 +7067,7 @@ esp_err_t WebCfgServer::processUpdate(PsychicRequest *request, PsychicResponse* 
         _preferences->putString(preference_ota_main_url, GITHUB_BETA_RELEASE_BINARY_URL);
         //}
     }
-    else if(request->hasParam("master"))
+    if(request->hasParam("master"))
     {
         /*
         if(request->hasParam("debug"))
@@ -7333,7 +7085,7 @@ esp_err_t WebCfgServer::processUpdate(PsychicRequest *request, PsychicResponse* 
         //}
     }
 #if (defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32)) && !defined(CONFIG_FREERTOS_UNICORE)
-    else if(request->hasParam("other"))
+    if(request->hasParam("other"))
     {
         res = buildConfirmHtml(request, resp, "Rebooting to update Nuki Hub and Nuki Hub updater<br/>Updating to latest RELEASE version", 2, true);
         _preferences->putString(preference_ota_updater_url, GITHUB_LATEST_UPDATER_BINARY_URL_OTHER);
@@ -7552,6 +7304,22 @@ void WebCfgServer::printParameter(PsychicStreamResponse *response, const char *d
     response->print("</td>");
     response->print("</tr>");
 
+}
+
+bool WebCfgServer::isParameterTrue(PsychicRequest* request, const char* key)
+{
+    if(request->hasParam(key))
+    {
+        const std::vector<PsychicWebParameter*> parameters = request->getAllParam(key);
+        for (PsychicWebParameter* parameter : parameters)
+        {
+            if(parameter->value() == "1")
+            {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 const std::vector<std::pair<String, String>> WebCfgServer::getNetworkDetectionOptions() const

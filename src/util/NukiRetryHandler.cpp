@@ -22,10 +22,7 @@ const Nuki::CmdResult NukiRetryHandler::retryComm(std::function<Nuki::CmdResult(
 
     while(retryCount < _nrOfRetries + 1 && cmdResult != Nuki::CmdResult::Success)
     {
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
+        wdtReset();
 
         cmdResult = func();
 
@@ -42,7 +39,7 @@ const Nuki::CmdResult NukiRetryHandler::retryComm(std::function<Nuki::CmdResult(
             Log->print(" of ");
             Log->println(_nrOfRetries);
 
-            vTaskDelay(_retryDelay / portTICK_PERIOD_MS);
+            espDelayAck(_retryDelay);
         }
     }
     setCommPins(LOW);
@@ -54,17 +51,11 @@ const Nuki::CmdResult NukiRetryHandler::retryComm(std::function<Nuki::CmdResult(
 void NukiRetryHandler::setCommPins(const uint8_t& value)
 {
     _gpio->setWs2812TriggerState(Ws2812Trigger::BluetoothComm, value == HIGH);
-    for (uint8_t pin : _pinsComm)
-    {
-        _gpio->setPinOutput(pin, value);
-    }
+    _gpio->setPinOutput(_pinsComm, value);
 }
 
 void NukiRetryHandler::setCommErrorPins(const uint8_t& value)
 {
     _gpio->setWs2812TriggerState(Ws2812Trigger::BluetoothCommError, value == HIGH);
-    for (uint8_t pin : _pinsCommError)
-    {
-        _gpio->setPinOutput(pin, value);
-    }
+    _gpio->setPinOutput(_pinsCommError, value);
 }

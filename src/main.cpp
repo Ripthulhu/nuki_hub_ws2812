@@ -12,6 +12,7 @@
 #endif
 #include "Config.h"
 #include "esp32-hal-log.h"
+#include "esp32-hal-bt-mem.h"
 #include "hal/wdt_hal.h"
 #include "esp_chip_info.h"
 #include "esp_netif_sntp.h"
@@ -67,6 +68,7 @@ bool lockEnabled = false;
 bool openerEnabled = false;
 bool wifiConnected = false;
 bool rebootLock = false;
+bool whiteListed = false;
 uint8_t lockRestartControllerCount = 0;
 uint8_t openerRestartControllerCount = 0;
 char16_t buffer_size = CHAR_BUFFER_SIZE;
@@ -123,6 +125,7 @@ bool webSerialEnabled = false;
 bool forceHostedUpdate = false;
 uint8_t partitionType = -1;
 
+String timeserver;
 uint8_t http_err = 0;
 int lastHTTPeventId = -1;
 bool doOta = false;
@@ -502,27 +505,12 @@ void setReroute()
     esp_log_level_set("*", ESP_LOG_DEBUG);
     esp_log_level_set("nvs", ESP_LOG_INFO);
     esp_log_level_set("wifi", ESP_LOG_INFO);
-#else
-    /*
-    esp_log_level_set("*", ESP_LOG_NONE);
-    esp_log_level_set("httpd", ESP_LOG_ERROR);
-    esp_log_level_set("httpd_sess", ESP_LOG_ERROR);
-    esp_log_level_set("httpd_parse", ESP_LOG_ERROR);
-    esp_log_level_set("httpd_txrx", ESP_LOG_ERROR);
-    esp_log_level_set("httpd_uri", ESP_LOG_ERROR);
-    esp_log_level_set("event", ESP_LOG_ERROR);
-    esp_log_level_set("psychic", ESP_LOG_ERROR);
-    esp_log_level_set("ARDUINO", ESP_LOG_DEBUG);
-    esp_log_level_set("nvs", ESP_LOG_ERROR);
-    esp_log_level_set("wifi", ESP_LOG_ERROR);
-    */
 #endif
 
     if(preferences->getBool(preference_mqtt_log_enabled))
     {
         esp_log_level_set("mqtt", ESP_LOG_NONE);
     }
-
 }
 
 uint8_t checkPartition()
@@ -728,6 +716,8 @@ void startNuki(bool lock)
 
 void restartServices(bool reconnect)
 {
+    restartEsp(RestartReason::RestartServices);
+/*
     bleDone = false;
     lockEnabled = preferences->getBool(preference_lock_enabled);
     openerEnabled = preferences->getBool(preference_opener_enabled);
@@ -896,148 +886,182 @@ void restartServices(bool reconnect)
             Log->println("Starting web server done");
         }
     }
+*/
 }
 #endif
+
+void initNetworkTask(const bool& connected, const bool& firstRun)
+{
+    if(!connected || !firstRun) return;
+
+#if !defined(NUKI_HUB_UPDATER) && (defined(CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE) || defined(CONFIG_ESP_WIFI_REMOTE_ENABLED))
+    //if (hostedHasUpdate() || forceHostedUpdate)
+    if (forceHostedUpdate)
+    {
+        int ret;
+        forceHostedUpdate = false;
+        preferences->putBool(preference_force_hosted_update, false);
+
+        Log->printf("Update URL: %s", hostedGetUpdateURL());
+        ret = ota_https_perform(hostedGetUpdateURL());
+        //ret = ota_https_perform("https://raw.githubusercontent.com/technyon/nuki_hub/binary/ota/hosted/network_adapter.bin");
+
+        if (ret == ESP_HOSTED_SLAVE_OTA_COMPLETED) {
+            Log->printf("Hosted OTA completed successfully");
+            ret = esp_hosted_slave_ota_activate();
+            if (ret == ESP_OK) {
+                Log->printf("Hosted Slave will reboot with new firmware");
+                Log->printf("********* Restarting host to avoid sync issues **********************");
+                vTaskDelay(pdMS_TO_TICKS(2000));
+                esp_restart();
+            } else {
+                Log->printf("Failed to activate Hosted OTA: %s", esp_err_to_name(ret));
+            }
+        } else if (ret == ESP_HOSTED_SLAVE_OTA_NOT_REQUIRED) {
+            Log->printf("Hosted OTA not required");
+        } else {
+            Log->printf("Hosted OTA failed: %s", esp_err_to_name(ret));
+        }
+    }
+#endif
+
+    if(preferences->getBool(preference_update_time, false))
+    {
+        esp_netif_sntp_start();
+    }
+
+    /* MDNS currently disabled for causing issues (9.10 / 2025-04-01)
+        if(webSSLStarted) {
+            if (MDNS.begin(preferences->getString(preference_hostname, "nukihub").c_str())) {
+                MDNS.addService("http", "tcp", 443);
+            }
+        }
+        else if(webStarted) {
+            if (MDNS.begin(preferences->getString(preference_hostname, "nukihub").c_str())) {
+                MDNS.addService("http", "tcp", 80);
+            }
+        }
+        */
+
+    setReroute();
+}
+
+void updateWebSerial(const bool& connected)
+{
+#ifndef NUKI_HUB_UPDATER
+    if(connected && webSerialEnabled && (webSSLStarted || webStarted))
+    {
+        webCfgServerSSL->updateWebSerial();
+        espDelayAck(50);
+    }
+#endif
+}
+
+void updateNukiNetwork(const bool& connected)
+{
+#ifndef NUKI_HUB_UPDATER
+    if (!connected) return;
+
+    if(lockStarted)
+    {
+        rebootLock = networkLock->update();
+        espDelayAck(50);
+    }
+
+    if(openerStarted)
+    {
+        networkOpener->update();
+        espDelayAck(50);
+    }
+#endif
+}
+
+void checkRestartEsp()
+{
+    if(espMillis() > restartTs)
+    {
+        partitionType = checkPartition();
+
+        if(partitionType!=1)
+        {
+            esp_ota_set_boot_partition(esp_ota_get_next_update_partition(NULL));
+        }
+
+        restartEsp(RestartReason::RestartTimer);
+    }
+}
+
+void checkBootLoopCounter(const int64_t ts)
+{
+    if(ts > 120000 && ts < 125000)
+    {
+        if(bootloopCounter > 0)
+        {
+            bootloopCounter = (int8_t)0;
+            Log->println("Bootloop counter reset");
+        }
+    }
+}
+
+void updateSerialReader()
+{
+#ifndef NUKI_HUB_UPDATER
+    if(serialReader != nullptr)
+    {
+        serialReader->update();
+    }
+#endif
+}
+
+void processNetworkTask(const bool& firstRun)
+{
+    int64_t ts = espMillis();
+
+    checkBootLoopCounter(ts);
+    updateSerialReader();
+
+    network->update();
+    espDelayAck(50);
+    bool connected = network->isConnected();
+
+    initNetworkTask(connected, firstRun);
+
+#ifndef NUKI_HUB_UPDATER
+    wifiConnected = network->wifiConnected();
+    int restartServ = network->getRestartServices();
+
+    if (restartServ == 1)
+    {
+        restartServices(false);
+        return;
+    }
+    if (restartServ == 2)
+    {
+        restartServices(true);
+        return;
+    }
+
+    updateWebSerial(connected);
+    updateNukiNetwork(connected);
+#endif
+}
 
 void networkTask(void *pvParameters)
 {
     int64_t networkLoopTs = 0;
-    bool reroute = true;
+    bool firstRun = true;
+
     if(preferences->getBool(preference_show_secrets, false))
     {
         preferences->putBool(preference_show_secrets, false);
     }
-    while(true)
+
+    while (true)
     {
-        int64_t ts = espMillis();
-        if(ts > 120000 && ts < 125000)
-        {
-            if(bootloopCounter > 0)
-            {
-                bootloopCounter = (int8_t)0;
-                Log->println("Bootloop counter reset");
-            }
-        }
-
+        processNetworkTask(firstRun);
+        checkRestartEsp();
 #ifndef NUKI_HUB_UPDATER
-        if(serialReader != nullptr)
-        {
-            serialReader->update();
-        }
-#endif
-        network->update();
-#ifndef NUKI_HUB_UPDATER
-        if(gpio != nullptr)
-        {
-            gpio->update();
-        }
-#endif
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(50 / portTICK_PERIOD_MS);
-        bool connected = network->isConnected();
-
-        if(connected && reroute)
-        {
-            #if !defined(NUKI_HUB_UPDATER) && (defined(CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE) || defined(CONFIG_ESP_WIFI_REMOTE_ENABLED))
-            //if (hostedHasUpdate() || forceHostedUpdate)
-            if (forceHostedUpdate)
-            {
-                int ret;
-                forceHostedUpdate = false;
-                preferences->putBool(preference_force_hosted_update, false);
-
-                Log->printf("Update URL: %s", hostedGetUpdateURL());
-                ret = ota_https_perform(hostedGetUpdateURL());
-                //ret = ota_https_perform("https://raw.githubusercontent.com/technyon/nuki_hub/binary/ota/hosted/network_adapter.bin");
-
-                if (ret == ESP_HOSTED_SLAVE_OTA_COMPLETED) {
-                    Log->printf("Hosted OTA completed successfully");
-                    ret = esp_hosted_slave_ota_activate();
-                    if (ret == ESP_OK) {
-                        Log->printf("Hosted Slave will reboot with new firmware");
-                        Log->printf("********* Restarting host to avoid sync issues **********************");
-                        vTaskDelay(pdMS_TO_TICKS(2000));
-                        esp_restart();
-                    } else {
-                        Log->printf("Failed to activate Hosted OTA: %s", esp_err_to_name(ret));
-                    }
-                } else if (ret == ESP_HOSTED_SLAVE_OTA_NOT_REQUIRED) {
-                    Log->printf("Hosted OTA not required");
-                } else {
-                    Log->printf("Hosted OTA failed: %s", esp_err_to_name(ret));
-                }
-            }
-            #endif
-
-            if(preferences->getBool(preference_update_time, false))
-            {
-                esp_netif_sntp_start();
-            }
-
-            /* MDNS currently disabled for causing issues (9.10 / 2025-04-01)
-            if(webSSLStarted) {
-                if (MDNS.begin(preferences->getString(preference_hostname, "nukihub").c_str())) {
-                    MDNS.addService("http", "tcp", 443);
-                }
-            }
-            else if(webStarted) {
-                if (MDNS.begin(preferences->getString(preference_hostname, "nukihub").c_str())) {
-                    MDNS.addService("http", "tcp", 80);
-                }
-            }
-            */
-
-            reroute = false;
-            setReroute();
-        }
-
-#ifndef NUKI_HUB_UPDATER
-        wifiConnected = network->wifiConnected();
-        int restartServ = network->getRestartServices();
-
-        if (restartServ == 1)
-        {
-            restartServices(false);
-        }
-        else if (restartServ == 2)
-        {
-            restartServices(true);
-        }
-        else
-        {
-            if(connected && webSerialEnabled && (webSSLStarted || webStarted))
-            {
-                webCfgServerSSL->updateWebSerial();
-                if (esp_task_wdt_status(NULL) == ESP_OK)
-                {
-                    esp_task_wdt_reset();
-                }
-                vTaskDelay(50 / portTICK_PERIOD_MS);
-            }
-
-            if(connected && lockStarted)
-            {
-                rebootLock = networkLock->update();
-                if (esp_task_wdt_status(NULL) == ESP_OK)
-                {
-                    esp_task_wdt_reset();
-                }
-                vTaskDelay(50 / portTICK_PERIOD_MS);
-            }
-
-            if(connected && openerStarted)
-            {
-                networkOpener->update();
-                if (esp_task_wdt_status(NULL) == ESP_OK)
-                {
-                    esp_task_wdt_reset();
-                }
-                vTaskDelay(50 / portTICK_PERIOD_MS);
-            }
-        }
+        if(gpio != nullptr) gpio->update();
 #endif
 
         if(espMillis() - networkLoopTs > 120000)
@@ -1046,23 +1070,9 @@ void networkTask(void *pvParameters)
             networkLoopTs = espMillis();
         }
 
-        if(espMillis() > restartTs)
-        {
-            partitionType = checkPartition();
+        espDelayAck(50);
 
-            if(partitionType!=1)
-            {
-                esp_ota_set_boot_partition(esp_ota_get_next_update_partition(NULL));
-            }
-
-            restartEsp(RestartReason::RestartTimer);
-        }
-
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(50 / portTICK_PERIOD_MS);
+        firstRun = false;
     }
 }
 
@@ -1113,6 +1123,114 @@ static void print_all_tasks_info(void)
     heap_caps_free_all_task_stat_arrays(&tasks_stat);
 }
 #endif
+
+void checkPairing()
+{
+    bool needsPairing = (lockStarted && !nuki->isPaired()) || (openerStarted && !nukiOpener->isPaired());
+    if (needsPairing)
+    {
+        espDelayAck(2500);
+    }
+    else if (!whiteListed)
+    {
+        whiteListed = true;
+        if(lockEnabled)
+        {
+            bleScanner->whitelist(nuki->getBleAddress());
+        }
+        if(openerEnabled)
+        {
+            bleScanner->whitelist(nukiOpener->getBleAddress());
+        }
+    }
+}
+
+bool processLock()
+{
+    if(!lockStarted) return true;
+
+    if (nuki->restartController() > 0)
+    {
+        if (lockRestartControllerCount > 3)
+        {
+            if (nuki->restartController() == 1)
+            {
+                restartEsp(RestartReason::BLEError);
+            }
+            else if (nuki->restartController() == 2)
+            {
+                restartEsp(RestartReason::BLEBeaconWatchdog);
+            }
+        }
+        else
+        {
+            lockRestartControllerCount += 1;
+            restartServices(false);
+            return false;
+        }
+    }
+    else
+    {
+        if (lockRestartControllerCount > 0 && nuki->hasConnected())
+        {
+            lockRestartControllerCount = 0;
+        }
+
+        nuki->update(rebootLock);
+        rebootLock = false;
+    }
+    return true;
+}
+
+void processOpener()
+{
+    if(!openerStarted) return;
+
+    if (nukiOpener->restartController() > 0)
+    {
+        if (openerRestartControllerCount > 3)
+        {
+            if (nukiOpener->restartController() == 1)
+            {
+                restartEsp(RestartReason::BLEError);
+            }
+            else if (nukiOpener->restartController() == 2)
+            {
+                restartEsp(RestartReason::BLEBeaconWatchdog);
+            }
+        }
+        else
+        {
+            openerRestartControllerCount += 1;
+            restartServices(false);
+        }
+    }
+    else
+    {
+        if (openerRestartControllerCount > 0 && nukiOpener->hasConnected())
+        {
+            openerRestartControllerCount = 0;
+        }
+
+        nukiOpener->update();
+    }
+}
+
+void processNukiTask()
+{
+    if(!disableNetwork && !wifiConnected || !bleDone) return;
+
+    if(bleScannerStarted)
+    {
+        bleScanner->update();
+        espDelayAck(20);
+    }
+
+    checkPairing();
+    if (!processLock()) return;
+    processOpener();
+}
+
 void nukiTask(void *pvParameters)
 {
     esp_task_wdt_add(NULL);
@@ -1123,142 +1241,26 @@ void nukiTask(void *pvParameters)
         if (esp_psram_get_size() <= 0)
         {
             Log->println("Waiting 20 seconds to start BLE because of MQTT SSL");
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(20000 / portTICK_PERIOD_MS);
+            espDelayAck(20000);
         }
 #else
         Log->println("Waiting 20 seconds to start BLE because of MQTT SSL");
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(20000 / portTICK_PERIOD_MS);
+        espDelayAck(20000);
 #endif
     }
     int64_t nukiLoopTs = 0;
-    bool whiteListed = false;
-    while(true)
+
+    while (true)
     {
-        if(disableNetwork && gpio != nullptr)
-        {
-            gpio->update();
-        }
-
-        if((disableNetwork || wifiConnected) && bleDone)
-        {
-            if(bleScannerStarted)
-            {
-                bleScanner->update();
-                if (esp_task_wdt_status(NULL) == ESP_OK)
-                {
-                    esp_task_wdt_reset();
-                }
-                vTaskDelay(20 / portTICK_PERIOD_MS);
-            }
-
-            bool needsPairing = (lockStarted && !nuki->isPaired()) || (openerStarted && !nukiOpener->isPaired());
-
-            if (needsPairing)
-            {
-                if (esp_task_wdt_status(NULL) == ESP_OK)
-                {
-                    esp_task_wdt_reset();
-                }
-                vTaskDelay(2500 / portTICK_PERIOD_MS);
-            }
-            else if (!whiteListed)
-            {
-                whiteListed = true;
-                if(lockEnabled)
-                {
-                    bleScanner->whitelist(nuki->getBleAddress());
-                }
-                if(openerEnabled)
-                {
-                    bleScanner->whitelist(nukiOpener->getBleAddress());
-                }
-            }
-
-            if(lockStarted)
-            {
-                if (nuki->restartController() > 0)
-                {
-                    if (lockRestartControllerCount > 3)
-                    {
-                        if (nuki->restartController() == 1)
-                        {
-                            restartEsp(RestartReason::BLEError);
-                        }
-                        else if (nuki->restartController() == 2)
-                        {
-                            restartEsp(RestartReason::BLEBeaconWatchdog);
-                        }
-                    }
-                    else
-                    {
-                        lockRestartControllerCount += 1;
-                        restartServices(false);
-                        continue;
-                    }
-                }
-                else
-                {
-                    if (lockRestartControllerCount > 0 && nuki->hasConnected())
-                    {
-                        lockRestartControllerCount = 0;
-                    }
-
-                    nuki->update(rebootLock);
-                    rebootLock = false;
-                }
-            }
-            if(openerStarted)
-            {
-                if (nukiOpener->restartController() > 0)
-                {
-                    if (openerRestartControllerCount > 3)
-                    {
-                        if (nukiOpener->restartController() == 1)
-                        {
-                            restartEsp(RestartReason::BLEError);
-                        }
-                        else if (nukiOpener->restartController() == 2)
-                        {
-                            restartEsp(RestartReason::BLEBeaconWatchdog);
-                        }
-                    }
-                    else
-                    {
-                        openerRestartControllerCount += 1;
-                        restartServices(false);
-                        continue;
-                    }
-                }
-                else
-                {
-                    if (openerRestartControllerCount > 0 && nukiOpener->hasConnected())
-                    {
-                        openerRestartControllerCount = 0;
-                    }
-
-                    nukiOpener->update();
-                }
-            }
-        }
+        processNukiTask();
+        if(disableNetwork && gpio != nullptr) gpio->update();
 
         if(espMillis() - nukiLoopTs > 120000)
         {
             Log->println("nukiTask is running");
             nukiLoopTs = espMillis();
         }
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(50 / portTICK_PERIOD_MS);
+        espDelayAck(50);
     }
 }
 
@@ -1324,7 +1326,7 @@ void otaTask(void *pvParameter)
     while(!network->isConnected())
     {
         Log->println("OTA waiting for network");
-        vTaskDelay(5000 / portTICK_PERIOD_MS);
+        espDelayAck(5000);
     }
 
     Log->println("Starting OTA task");
@@ -1360,20 +1362,12 @@ void otaTask(void *pvParameter)
         {
             Log->println("Firmware upgrade failed, retrying in 5 seconds");
             retryCount++;
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(5000 / portTICK_PERIOD_MS);
+            espDelayAck(5000);
             continue;
         }
-        while (1)
+        while (true)
         {
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(1000 / portTICK_PERIOD_MS);
+            espDelayAck(1000);
         }
     }
     Log->println("Firmware upgrade failed, restarting");
@@ -1422,11 +1416,7 @@ void setupTasks(bool ota)
 void logCoreDump()
 {
     coredumpPrinted = false;
-    if (esp_task_wdt_status(NULL) == ESP_OK)
-    {
-        esp_task_wdt_reset();
-    }
-    vTaskDelay(500 / portTICK_PERIOD_MS);
+    espDelayAck(500);
     Log->println("Printing coredump and saving to coredump.hex on SPIFFS");
     size_t size = 0;
     size_t address = 0;
@@ -1786,7 +1776,7 @@ void setup()
     }
 #endif
 
-    String timeserver = preferences->getString(preference_time_server, "pool.ntp.org");
+    timeserver = preferences->getString(preference_time_server, "pool.ntp.org");
     esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG(timeserver.c_str());
     config.start = false;
     config.server_from_dhcp = true;

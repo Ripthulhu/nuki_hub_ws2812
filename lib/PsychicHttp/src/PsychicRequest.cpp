@@ -430,24 +430,21 @@ PsychicWebParameter* PsychicRequest::getParam(const char* key)
   return NULL;
 }
 
-PsychicWebParameter * PsychicRequest::getParam(int index)
-{
-  if (_params.size() > index){
-    std::list<PsychicWebParameter*>::iterator it = _params.begin();
-    for(int i=0; i<index; i++){
-        ++it;
-    }
-    return *it;
-  }
-  return NULL;
-}
-
 PsychicWebParameter* PsychicRequest::getParam(const char* key, bool isPost, bool isFile)
 {
   for (auto* param : _params)
     if (param->name().equals(key) && isPost == param->isPost() && isFile == param->isFile())
       return param;
   return NULL;
+}
+
+std::vector<PsychicWebParameter*> PsychicRequest::getAllParam(const char* name)
+{
+  std::vector<PsychicWebParameter*> results;
+  for (auto* param : _params)
+    if (param->name().equals(name))
+      results.push_back(param);
+  return results;
 }
 
 bool PsychicRequest::hasSessionKey(const String& key)

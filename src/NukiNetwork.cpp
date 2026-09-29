@@ -197,8 +197,8 @@ void NukiNetwork::initialize()
 
     if(_hostname == "")
     {
-        char _nukiHubUidString[20];
-        uint8_t mac[8];
+        char _nukiHubUidString[21];
+        uint8_t mac[8] = {0};
         esp_efuse_mac_get_default(mac);
         uint64_t curDevId;
         memcpy(&curDevId, &mac, 8);
@@ -240,8 +240,8 @@ void NukiNetwork::initialize()
 
         if(_hostname == "")
         {
-            char _nukiHubUidString[20];
-            uint8_t mac[8];
+            char _nukiHubUidString[21];
+            uint8_t mac[8] = {0};
             esp_efuse_mac_get_default(mac);
             uint64_t curDevId;
             memcpy(&curDevId, &mac, 8);
@@ -491,11 +491,7 @@ bool NukiNetwork::update()
         bool success = reconnect();
         if(!success)
         {
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(2000 / portTICK_PERIOD_MS);
+            espDelayAck(2000);
             _mqttConnectCounter++;
             return false;
         }
@@ -504,22 +500,14 @@ bool NukiNetwork::update()
         if(forceEnableWebServer && !_webEnabled)
         {
             forceEnableWebServer = false;
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(200 / portTICK_PERIOD_MS);
+            espDelayAck(200);
             setRestartServices(false);
         }
         else if(!_webEnabled)
         {
             forceEnableWebServer = false;
         }
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(2000 / portTICK_PERIOD_MS);
+        espDelayAck(2000);
     }
 
     if(!_device->isConnected() || !_device->mqttConnected() )
@@ -531,18 +519,10 @@ bool NukiNetwork::update()
                 forceEnableWebServer = true;
             }
             Log->println("Network timeout has been reached, restarting ...");
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(200 / portTICK_PERIOD_MS);
+            espDelayAck(200);
             restartEsp(RestartReason::NetworkTimeoutWatchdog);
         }
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(2000 / portTICK_PERIOD_MS);
+        espDelayAck(2000);
         return false;
     }
 
@@ -688,15 +668,8 @@ void NukiNetwork::updateNetworkStatusLeds()
     _gpio->setWs2812TriggerState(Ws2812Trigger::MqttConnected, mqttConnected);
     _gpio->setWs2812TriggerState(Ws2812Trigger::NetworkConnected, networkConnected);
     _gpio->setStatusDisplayConnectivity(networkConnected, mqttConnected);
-
-    for (uint8_t pin : _pinsMqttConnected)
-    {
-        _gpio->setPinOutput(pin, mqttConnected ? HIGH : LOW);
-    }
-    for (uint8_t pin : _pinsNetworkConnected)
-    {
-        _gpio->setPinOutput(pin, networkConnected ? HIGH : LOW);
-    }
+    _gpio->setPinOutput(_pinsMqttConnected, mqttConnected ? HIGH : LOW);
+    _gpio->setPinOutput(_pinsNetworkConnected, networkConnected ? HIGH : LOW);
 }
 
 void NukiNetwork::checkInternetConnectivity()
@@ -795,11 +768,7 @@ bool NukiNetwork::reconnect(bool force)
 
         while(!_connectReplyReceived && espMillis() < timeout)
         {
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(50 / portTICK_PERIOD_MS);
+            espDelayAck(50);
             _device->update();
             if(_keepAliveCallback != nullptr)
             {
@@ -812,11 +781,7 @@ bool NukiNetwork::reconnect(bool force)
             Log->println("MQTT connected");
             _mqttConnectedTs = espMillis();
             _mqttConnectionState = 1;
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(100 / portTICK_PERIOD_MS);
+            espDelayAck(100);
             _device->mqttOnMessage(onMqttDataReceivedCallback);
 
             if(_firstConnect)
@@ -1062,11 +1027,7 @@ void NukiNetwork::onMqttDataReceived(const char* topic, byte* payload, const uns
     {
         Log->println("Restart requested via MQTT.");
         clearWifiFallback();
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(200 / portTICK_PERIOD_MS);
+        espDelayAck(200);
         restartEsp(RestartReason::RequestedViaMqtt);
     }
     else if(comparePrefixedPath(topic, mqtt_topic_update) && strcmp(data, "1") == 0 && _preferences->getBool(preference_update_from_mqtt, false) && !mqttRecentlyConnected() && _hasInternet)
@@ -1119,11 +1080,7 @@ void NukiNetwork::onMqttDataReceived(const char* topic, byte* payload, const uns
                     _preferences->putString(preference_ota_updater_url, GITHUB_LATEST_UPDATER_BINARY_URL);
                     _preferences->putString(preference_ota_main_url, GITHUB_LATEST_RELEASE_BINARY_URL);
                     Log->println("Updating to latest release version.");
-                    if (esp_task_wdt_status(NULL) == ESP_OK)
-                    {
-                        esp_task_wdt_reset();
-                    }
-                    vTaskDelay(200 / portTICK_PERIOD_MS);
+                    espDelayAck(200);
                     restartEsp(RestartReason::OTAReboot);
                 }
             }
@@ -1138,11 +1095,7 @@ void NukiNetwork::onMqttDataReceived(const char* topic, byte* payload, const uns
                     _preferences->putString(preference_ota_updater_url, GITHUB_BETA_UPDATER_BINARY_URL);
                     _preferences->putString(preference_ota_main_url, GITHUB_BETA_RELEASE_BINARY_URL);
                     Log->println("Updating to latest beta version.");
-                    if (esp_task_wdt_status(NULL) == ESP_OK)
-                    {
-                        esp_task_wdt_reset();
-                    }
-                    vTaskDelay(200 / portTICK_PERIOD_MS);
+                    espDelayAck(200);
                     restartEsp(RestartReason::OTAReboot);
                 }
             }
@@ -1157,11 +1110,7 @@ void NukiNetwork::onMqttDataReceived(const char* topic, byte* payload, const uns
                     _preferences->putString(preference_ota_updater_url, GITHUB_MASTER_UPDATER_BINARY_URL);
                     _preferences->putString(preference_ota_main_url, GITHUB_MASTER_RELEASE_BINARY_URL);
                     Log->println("Updating to latest developmemt version.");
-                    if (esp_task_wdt_status(NULL) == ESP_OK)
-                    {
-                        esp_task_wdt_reset();
-                    }
-                    vTaskDelay(200 / portTICK_PERIOD_MS);
+                    espDelayAck(200);
                     restartEsp(RestartReason::OTAReboot);
                 }
             }
@@ -1176,11 +1125,7 @@ void NukiNetwork::onMqttDataReceived(const char* topic, byte* payload, const uns
                     _preferences->putString(preference_ota_updater_url, GITHUB_LATEST_UPDATER_BINARY_URL);
                     _preferences->putString(preference_ota_main_url, GITHUB_LATEST_RELEASE_BINARY_URL);
                     Log->println("Updating to latest release version.");
-                    if (esp_task_wdt_status(NULL) == ESP_OK)
-                    {
-                        esp_task_wdt_reset();
-                    }
-                    vTaskDelay(200 / portTICK_PERIOD_MS);
+                    espDelayAck(200);
                     restartEsp(RestartReason::OTAReboot);
                 }
             }
@@ -1192,11 +1137,7 @@ void NukiNetwork::onMqttDataReceived(const char* topic, byte* payload, const uns
     }
     else if(comparePrefixedPath(topic, mqtt_topic_webserver_action) && !mqttRecentlyConnected())
     {
-        if(strcmp(data, "") == 0 ||
-                strcmp(data, "--") == 0)
-        {
-            return;
-        }
+        if(strcmp(data, "") == 0 || strcmp(data, "--") == 0) return;
 
         if(strcmp(data, "1") == 0)
         {
@@ -1217,11 +1158,7 @@ void NukiNetwork::onMqttDataReceived(const char* topic, byte* payload, const uns
             _preferences->putBool(preference_webserver_enabled, false);
         }
         clearWifiFallback();
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(200 / portTICK_PERIOD_MS);
+        espDelayAck(200);
         setRestartServices(false);
     }
     else if(comparePrefixedPath(topic, mqtt_topic_nuki_hub_config_action) && !mqttRecentlyConnected())
@@ -1273,11 +1210,7 @@ void NukiNetwork::onMqttDataReceived(const char* topic, byte* payload, const uns
                             while (duoResult == 2)
                             {
                                 duoResult = _importExport->checkDuoApprove();
-                                if (esp_task_wdt_status(NULL) == ESP_OK)
-                                {
-                                    esp_task_wdt_reset();
-                                }
-                                vTaskDelay(2000 / portTICK_PERIOD_MS);
+                                espDelayAck(2000);
                             }
                         }
 
@@ -1394,11 +1327,7 @@ void NukiNetwork::onMqttDataReceived(const char* topic, byte* payload, const uns
                         serializeJson(json, _buffer, _bufferSize);
                         publishString(_maintenancePathPrefix, mqtt_topic_nuki_hub_config_json, _buffer, false);
                         publishString(_maintenancePathPrefix, mqtt_topic_nuki_hub_config_action, "--", true);
-                        if (esp_task_wdt_status(NULL) == ESP_OK)
-                        {
-                            esp_task_wdt_reset();
-                        }
-                        vTaskDelay(200 / portTICK_PERIOD_MS);
+                        espDelayAck(200);
                         restartEsp(RestartReason::ConfigurationUpdated);
                     }
                     else

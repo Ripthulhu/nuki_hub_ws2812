@@ -68,12 +68,10 @@ bool Gpio::isTriggered(const PinEntry& entry)
 {
 //    Log->println(" ------------ ");
 
-    const int threshold = 3;
     if(entry.pin >= _triggerState.size())
     {
         return false;
     }
-
     uint8_t state = digitalRead(entry.pin);
     uint8_t lastState = (_triggerState[entry.pin] & 0x80) >> 7;
 
@@ -108,7 +106,7 @@ bool Gpio::isTriggered(const PinEntry& entry)
         return false;
     }
 
-    if(entry.role == PinRole::GeneralInputPullDown || entry.role == PinRole::GeneralInputPullUp)
+    if(entry.role == PinRole::GeneralInputPullDown || entry.role == PinRole::GeneralInputPullUp || entry.role == PinRole::DoorSensorDoorOpenOnConnected || entry.role == PinRole::DoorSensorDoorClosedOnConnected)
     {
         return true;
     }
@@ -122,42 +120,50 @@ void Gpio::onTimer()
     {
         switch(entry.role)
         {
-        case PinRole::InputLock:
-        case PinRole::InputUnlock:
-        case PinRole::InputUnlatch:
-        case PinRole::InputLockNgo:
-        case PinRole::InputLockNgoUnlatch:
-        case PinRole::InputElectricStrikeActuation:
-        case PinRole::InputActivateRTO:
-        case PinRole::InputActivateCM:
-        case PinRole::InputDeactivateRtoCm:
-        case PinRole::InputDeactivateRTO:
-        case PinRole::InputDeactivateCM:
-        case PinRole::GeneralInputPullDown:
-        case PinRole::GeneralInputPullUp:
-            if(isTriggered(entry))
-            {
-                _inst->notify(getGpioAction(entry.role), entry.pin);
-            }
-            break;
-        case PinRole::OutputHighLocked:
-        case PinRole::OutputHighUnlocked:
-        case PinRole::OutputHighMotorBlocked:
-        case PinRole::OutputHighRtoActive:
-        case PinRole::OutputHighCmActive:
-        case PinRole::OutputHighRtoOrCmActive:
-        case PinRole::GeneralOutput:
-        case PinRole::Ethernet:
-        // ignore. This case should not occur since pins are configured as output
-        default:
-            break;
+            case PinRole::InputLock:
+            case PinRole::InputUnlock:
+            case PinRole::InputUnlatch:
+            case PinRole::InputLockNgo:
+            case PinRole::InputLockNgoUnlatch:
+            case PinRole::InputElectricStrikeActuation:
+            case PinRole::InputActivateRTO:
+            case PinRole::InputActivateCM:
+            case PinRole::InputDeactivateRtoCm:
+            case PinRole::InputDeactivateRTO:
+            case PinRole::InputDeactivateCM:
+            case PinRole::GeneralInputPullDown:
+            case PinRole::GeneralInputPullUp:
+            case PinRole::DoorSensorDoorOpenOnConnected:
+            case PinRole::DoorSensorDoorClosedOnConnected:
+                if(isTriggered(entry))
+                {
+                    _inst->notify(getGpioAction(entry), entry.pin);
+                }
+                break;
+            case PinRole::OutputHighLocked:
+            case PinRole::OutputHighUnlocked:
+            case PinRole::OutputHighMotorBlocked:
+            case PinRole::OutputHighRtoActive:
+            case PinRole::OutputHighCmActive:
+            case PinRole::OutputHighRtoOrCmActive:
+            case PinRole::GeneralOutput:
+            case PinRole::Ethernet:
+            // ignore. This case should not occur since pins are configured as output
+            default:
+                break;
         }
     }
 }
 
 void Gpio::isrOnTimer()
 {
-    _inst->onTimer();
+    // Callbacks may allocate or take driver mutexes; run them in the worker.
+    _inst->_inputPollPending.store(true, std::memory_order_relaxed);
+}
+
+void Gpio::pollInputs()
+{
+    if(_inputPollPending.exchange(false, std::memory_order_relaxed)) onTimer();
 }
 
 void Gpio::init()
@@ -178,28 +184,40 @@ void Gpio::init()
 
 void Gpio::startWs2812Task()
 {
-    if(_ws2812 == nullptr || _ws2812Task != nullptr)
+    if(_ws2812 != nullptr && _ws2812Task == nullptr &&
+            xTaskCreate(ws2812Task, "ws2812", 3072, this, 1, &_ws2812Task) != pdPASS)
     {
-        return;
+        Log->println("LED task creation failed; using main-loop fallback");
     }
-
-    xTaskCreate(ws2812Task, "ws2812", 3072, this, 1, &_ws2812Task);
+    if(_statusDisplay != nullptr && _statusDisplayTask == nullptr &&
+            xTaskCreate(statusDisplayTask, "oled", 6144, this, 1, &_statusDisplayTask) != pdPASS)
+    {
+        Log->println("Display task creation failed; using main-loop fallback");
+    }
 }
 
 void Gpio::ws2812Task(void* parameter)
 {
     Gpio* gpio = static_cast<Gpio*>(parameter);
+    TickType_t wakeTime = xTaskGetTickCount();
     while(true)
     {
         if(gpio != nullptr && gpio->_ws2812 != nullptr)
         {
+            gpio->pollInputs();
             gpio->_ws2812->update();
         }
-        if(gpio != nullptr && gpio->_statusDisplay != nullptr)
-        {
-            gpio->_statusDisplay->update();
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelayUntil(&wakeTime, pdMS_TO_TICKS(10));
+    }
+}
+
+void Gpio::statusDisplayTask(void* parameter)
+{
+    Gpio* gpio = static_cast<Gpio*>(parameter);
+    while(true)
+    {
+        gpio->_statusDisplay->update();
+        vTaskDelay(1);
     }
 }
 
@@ -233,43 +251,47 @@ void Gpio::setPins()
 
         switch(entry.role)
         {
-        case PinRole::InputLock:
-        case PinRole::InputUnlock:
-        case PinRole::InputUnlatch:
-        case PinRole::InputLockNgo:
-        case PinRole::InputLockNgoUnlatch:
-        case PinRole::InputElectricStrikeActuation:
-        case PinRole::InputActivateRTO:
-        case PinRole::InputActivateCM:
-        case PinRole::InputDeactivateRtoCm:
-        case PinRole::InputDeactivateRTO:
-        case PinRole::InputDeactivateCM:
-        case PinRole::GeneralInputPullUp:
-            pinMode(entry.pin, INPUT_PULLUP);
-            hasInputPin = true;
-            break;
-        case PinRole::GeneralInputPullDown:
-            pinMode(entry.pin, INPUT_PULLDOWN);
-            hasInputPin = true;
-            break;
-        case PinRole::OutputHighLocked:
-        case PinRole::OutputHighUnlocked:
-        case PinRole::OutputHighMotorBlocked:
-        case PinRole::OutputHighRtoActive:
-        case PinRole::OutputHighCmActive:
-        case PinRole::OutputHighRtoOrCmActive:
-        case PinRole::GeneralOutput:
-        case PinRole::OutputHighMqttConnected:
-        case PinRole::OutputHighNetworkConnected:
-        case PinRole::OutputHighBluetoothCommError:
-        case PinRole::OutputHighBluetoothComm:
-            pinMode(entry.pin, OUTPUT);
-            break;
-        case PinRole::Ws2812Data:
-        case PinRole::Ssd1306I2c:
-        case PinRole::Ethernet:
-        default:
-            break;
+            case PinRole::InputLock:
+            case PinRole::InputUnlock:
+            case PinRole::InputUnlatch:
+            case PinRole::InputLockNgo:
+            case PinRole::InputLockNgoUnlatch:
+            case PinRole::InputElectricStrikeActuation:
+            case PinRole::InputActivateRTO:
+            case PinRole::InputActivateCM:
+            case PinRole::InputDeactivateRtoCm:
+            case PinRole::InputDeactivateRTO:
+            case PinRole::InputDeactivateCM:
+            case PinRole::GeneralInputPullUp:
+            case PinRole::DoorSensorDoorOpenOnConnected:
+            case PinRole::DoorSensorDoorClosedOnConnected:
+                pinMode(entry.pin, INPUT_PULLUP);
+                hasInputPin = true;
+                break;
+            case PinRole::GeneralInputPullDown:
+                pinMode(entry.pin, INPUT_PULLDOWN);
+                hasInputPin = true;
+                break;
+            case PinRole::OutputHighLocked:
+            case PinRole::OutputHighUnlocked:
+            case PinRole::OutputHighMotorBlocked:
+            case PinRole::OutputHighRtoActive:
+            case PinRole::OutputHighCmActive:
+            case PinRole::OutputHighRtoOrCmActive:
+            case PinRole::GeneralOutput:
+            case PinRole::OutputHighMqttConnected:
+            case PinRole::OutputHighNetworkConnected:
+            case PinRole::OutputHighBluetoothCommError:
+            case PinRole::OutputHighBluetoothComm:
+            case PinRole::OutputHighDoorOpen:
+            case PinRole::OutputHighDoorClosed:
+                pinMode(entry.pin, OUTPUT);
+                break;
+            case PinRole::Ws2812Data:
+            case PinRole::Ssd1306I2c:
+            case PinRole::Ethernet:
+            default:
+                break;
         }
     }
 
@@ -642,60 +664,71 @@ String Gpio::getRoleDescription(const PinRole& role) const
         return "WS2812/NeoPixel data";
     case PinRole::Ssd1306I2c:
         return "SSD1306 I2C";
+    case PinRole::DoorSensorDoorOpenOnConnected:
+        return "Door sensor: Door open on connected";
+    case PinRole::DoorSensorDoorClosedOnConnected:
+        return "Door sensor: Door closed on connected";
+    case PinRole::OutputHighDoorOpen:
+        return "Output: High when door is open";
+    case PinRole::OutputHighDoorClosed:
+        return "Output: High when door is closed";
     default:
         return "Unknown";
     }
 }
 
-GpioAction Gpio::getGpioAction(const PinRole &role) const
+GpioAction Gpio::getGpioAction(const PinEntry& entry) const
 {
-    switch(role)
+    switch(entry.role)
     {
-    case PinRole::Disabled:
-        return GpioAction::None;
-    case PinRole::InputLock:
-        return GpioAction::Lock;
-    case PinRole::InputUnlock:
-        return GpioAction::Unlock;
-    case PinRole::InputUnlatch:
-        return GpioAction::Unlatch;
-    case PinRole::InputLockNgo:
-        return GpioAction::LockNgo;
-    case PinRole::InputLockNgoUnlatch:
-        return GpioAction::LockNgoUnlatch;
-    case PinRole::InputElectricStrikeActuation:
-        return GpioAction::ElectricStrikeActuation;
-    case PinRole::InputActivateRTO:
-        return GpioAction::ActivateRTO;
-    case PinRole::InputActivateCM:
-        return GpioAction::ActivateCM;
-    case PinRole::InputDeactivateRtoCm:
-        return GpioAction::DeactivateRtoCm;
-    case PinRole::InputDeactivateRTO:
-        return GpioAction::DeactivateRTO;
-    case PinRole::InputDeactivateCM:
-        return GpioAction::DeactivateCM;
+        case PinRole::Disabled:
+            return GpioAction::None;
+        case PinRole::InputLock:
+            return GpioAction::Lock;
+        case PinRole::InputUnlock:
+            return GpioAction::Unlock;
+        case PinRole::InputUnlatch:
+            return GpioAction::Unlatch;
+        case PinRole::InputLockNgo:
+            return GpioAction::LockNgo;
+        case PinRole::InputLockNgoUnlatch:
+            return GpioAction::LockNgoUnlatch;
+        case PinRole::InputElectricStrikeActuation:
+            return GpioAction::ElectricStrikeActuation;
+        case PinRole::InputActivateRTO:
+            return GpioAction::ActivateRTO;
+        case PinRole::InputActivateCM:
+            return GpioAction::ActivateCM;
+        case PinRole::InputDeactivateRtoCm:
+            return GpioAction::DeactivateRtoCm;
+        case PinRole::InputDeactivateRTO:
+            return GpioAction::DeactivateRTO;
+        case PinRole::InputDeactivateCM:
+            return GpioAction::DeactivateCM;
+        case PinRole::DoorSensorDoorOpenOnConnected:
+            return digitalRead(entry.pin) == LOW ? GpioAction::DoorSensorOpen : GpioAction::DoorSensorClosed;
+        case PinRole::DoorSensorDoorClosedOnConnected:
+            return digitalRead(entry.pin) == LOW ? GpioAction::DoorSensorClosed : GpioAction::DoorSensorOpen;
+        case PinRole::GeneralInputPullDown:
+        case PinRole::GeneralInputPullUp:
+            return GpioAction::GeneralInput;
 
-    case PinRole::GeneralInputPullDown:
-    case PinRole::GeneralInputPullUp:
-        return GpioAction::GeneralInput;
-
-    case PinRole::GeneralOutput:
-    case PinRole::Ethernet:
-    case PinRole::OutputHighLocked:
-    case PinRole::OutputHighUnlocked:
-    case PinRole::OutputHighMotorBlocked:
-    case PinRole::OutputHighRtoActive:
-    case PinRole::OutputHighCmActive:
-    case PinRole::OutputHighRtoOrCmActive:
-    case PinRole::OutputHighMqttConnected:
-    case PinRole::OutputHighNetworkConnected:
-    case PinRole::OutputHighBluetoothComm:
-    case PinRole::OutputHighBluetoothCommError:
-    case PinRole::Ws2812Data:
-    case PinRole::Ssd1306I2c:
-    default:
-        return GpioAction::None;
+        case PinRole::GeneralOutput:
+        case PinRole::Ethernet:
+        case PinRole::OutputHighLocked:
+        case PinRole::OutputHighUnlocked:
+        case PinRole::OutputHighMotorBlocked:
+        case PinRole::OutputHighRtoActive:
+        case PinRole::OutputHighCmActive:
+        case PinRole::OutputHighRtoOrCmActive:
+        case PinRole::OutputHighMqttConnected:
+        case PinRole::OutputHighNetworkConnected:
+        case PinRole::OutputHighBluetoothComm:
+        case PinRole::OutputHighBluetoothCommError:
+        case PinRole::OutputHighDoorOpen:
+        case PinRole::OutputHighDoorClosed:
+        default:
+            return GpioAction::None;
     }
 }
 
@@ -808,11 +841,12 @@ void Gpio::addCallback(std::function<void(const GpioAction&, const int&)> callba
 
 void Gpio::update()
 {
-    if(_ws2812 != nullptr && _ws2812Task == nullptr)
+    if(_ws2812Task == nullptr)
     {
-        _ws2812->update();
+        pollInputs();
+        if(_ws2812 != nullptr) _ws2812->update();
     }
-    if(_statusDisplay != nullptr)
+    if(_statusDisplayTask == nullptr && _statusDisplay != nullptr)
     {
         _statusDisplay->update();
     }
@@ -901,4 +935,12 @@ void Gpio::setWs2812TriggerState(Ws2812Trigger trigger, bool active)
 void Gpio::setPinOutput(const uint8_t& pin, const uint8_t& state)
 {
     digitalWrite(pin, state);
+}
+
+void Gpio::setPinOutput(const std::vector<uint8_t>& pins, const uint8_t& state)
+{
+    for(const auto& pin : pins)
+    {
+        digitalWrite(pin, state);
+    }
 }

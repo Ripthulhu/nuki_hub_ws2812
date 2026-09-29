@@ -68,6 +68,9 @@ void NukiNetworkLock::initialize()
     _network->subscribe(_mqttPath, mqtt_topic_query_lockstate);
     _network->subscribe(_mqttPath, mqtt_topic_query_battery);
 
+    _network->initTopic(_mqttPath, mqtt_topic_doorsensorOverride, "--");
+    _network->subscribe(_mqttPath, mqtt_topic_doorsensorOverride);
+
     _network->initTopic(_mqttPath, mqtt_topic_auth_action, "--");
     _network->initTopic(_mqttPath, mqtt_topic_timecontrol_action, "--");
     _network->initTopic(_mqttPath, mqtt_topic_keypad_json_action, "--");
@@ -271,6 +274,18 @@ void NukiNetworkLock::onMqttDataReceived(const char* topic, byte* payload, const
         case LockActionResult::Failed:
             _nukiPublisher->publishString(mqtt_topic_lock_action, "error", false);
             break;
+        }
+    }
+
+    if(comparePrefixedPath(topic, mqtt_topic_doorsensorOverride))
+    {
+        if(strcmp(data, "0") == 0)
+        {
+            _requestDoorSensorOverride = DoorSensorOverride::DoorClosed;
+        }
+        if(strcmp(data, "1") == 0)
+        {
+            _requestDoorSensorOverride = DoorSensorOverride::DoorOpen;
         }
     }
 
@@ -1073,7 +1088,6 @@ void NukiNetworkLock::publishKeypad(const std::list<NukiLock::KeypadEntry>& entr
 
             String basePathPrefix = "~";
             basePathPrefix.concat(basePath);
-            const char *basePathPrefixChr = basePathPrefix.c_str();
 
             std::string baseCommand = std::string("{ \"action\": \"update\", \"codeId\": \"") + std::to_string(entry.codeId);
             std::string enaCommand = baseCommand + (char*)"\", \"enabled\": \"1\" }";
@@ -1099,7 +1113,7 @@ void NukiNetworkLock::publishKeypad(const std::list<NukiLock::KeypadEntry>& entr
                                        "diagnostic",
                                        String("~") + mqtt_topic_keypad_json_action,
             {
-                { (char*)"json_attr_t", (char*)basePathPrefixChr },
+                { (char*)"json_attr_t", (char*)basePathPrefix.c_str() },
                 { (char*)"pl_on", (char*)enaCommand.c_str() },
                 { (char*)"pl_off", (char*)disCommand.c_str() },
                 { (char*)"val_tpl", (char*)"{{value_json.enabled}}" },
@@ -1529,6 +1543,13 @@ void NukiNetworkLock::publishStatusUpdated(const bool statusUpdated)
     _nukiPublisher->publishBool(mqtt_topic_lock_status_updated, statusUpdated, true);
 }
 
+DoorSensorOverride NukiNetworkLock::getRequestDoorSensorOverride()
+{
+    DoorSensorOverride r = _requestDoorSensorOverride;
+    _requestDoorSensorOverride = DoorSensorOverride::NoOverride;
+    return r;
+}
+
 void NukiNetworkLock::setLockActionReceivedCallback(LockActionResult (*lockActionReceivedCallback)(const char *))
 {
     _lockActionReceivedCallback = lockActionReceivedCallback;
@@ -1604,6 +1625,11 @@ const bool NukiNetworkLock::comparePrefixedPath(const char *fullPath, const char
 void NukiNetworkLock::publishOffAction(const int value)
 {
     _network->publishInt(_nukiOfficial->getMqttPath(), mqtt_topic_official_lock_action, value, false);
+}
+
+void NukiNetworkLock::publishOverrideDoorSensorOverrideResult(const char* result)
+{
+    _nukiPublisher->publishString(mqtt_topic_doorsensorOverride, result, true);
 }
 
 String NukiNetworkLock::concat(String a, String b)

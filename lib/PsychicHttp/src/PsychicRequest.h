@@ -6,6 +6,7 @@
 #include "PsychicEndpoint.h"
 #include "PsychicHttpServer.h"
 #include "PsychicWebParameter.h"
+#include <vector>
 
 #ifdef PSY_ENABLE_REGEX
   #include <regex>
@@ -134,8 +135,8 @@ class PsychicRequest
     bool hasParam(const char* key);
     bool hasParam(const char* key, bool isPost, bool isFile = false);
     PsychicWebParameter* getParam(const char* name);
-    PsychicWebParameter* getParam(int index);
     PsychicWebParameter* getParam(const char* name, bool isPost, bool isFile = false);
+    std::vector<PsychicWebParameter*> getAllParam(const char* name);
 
     const String getFilename();
 

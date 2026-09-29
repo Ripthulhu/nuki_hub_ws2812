@@ -1,0 +1,19 @@
+Ponytail audit: upstream 9.18 integration, before the parallel OLED redesign
+
+Scope: application, build scripts, CI, dependency manifests and vendored code.
+Recommendations only; no removals were applied by this audit. References below
+use the preserved pre-redesign renderer in commit 340c5d04.
+
+delete: Historical patches/ws2812-status-led/001.patch through 022.patch duplicate tracked source (10,292 lines). Keep the source commits and Git history; remove the patch archive after publishing that history. [patches/ws2812-status-led]
+delete: Nine unreachable renderer methods plus declarations (722 lines): drawStatusBackdrop, drawStatusAccent, drawPerspectivePortal, drawLockMechanism3d, drawDoorway3d, drawRing3d, drawStatusCore3d, drawAeroEnvironment and drawEllipse. Replacement: nothing; preserve shared helpers still called by the live wave renderer. [src/Ssd1306StatusDisplay.cpp:1060; src/Ssd1306StatusDisplay.h]
+delete: Unused drawText and drawBigTextCentered methods and declarations (25 lines). Replacement: the already-used text rendering paths. [src/Ssd1306StatusDisplay.cpp:2479; src/Ssd1306StatusDisplay.cpp:2573]
+stdlib: positiveAbs and clampValue hand-roll standard operations (17 net lines). Replacement: std::abs and std::clamp. [src/Ssd1306StatusDisplay.cpp:325]
+delete: _dirty is written but never read (13 lines). Replacement: nothing; the frame scheduler already decides when to draw. [src/Ssd1306StatusDisplay.h:101; src/Ssd1306StatusDisplay.cpp]
+shrink: Duplicate scaleComponent/scale brightness arithmetic (5 lines). Replacement: call the existing helper. [src/Ws2812StatusLed.cpp:63; src/Ws2812StatusLed.cpp:868]
+
+Line counts are source-maintenance savings, not a firmware size prediction.
+Unreachable functions can already be eliminated by the linker. No dependency
+removal is justified by this audit. Vendored upstream libraries should remain
+upstream-managed rather than carrying cosmetic fork-only changes.
+
+net: -11074 lines, -0 deps possible.

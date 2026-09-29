@@ -1,5 +1,6 @@
 #include "esp_task_wdt.h"
 #include "WifiDevice.h"
+
 #include "../PreferencesKeys.h"
 #include "../Logger.h"
 #include "../RestartReason.h"
@@ -68,11 +69,7 @@ void WifiDevice::scan(bool passive, bool async)
     int loop = 0;
     while (!_wifiClientStarted && loop < 50)
     {
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(100 / portTICK_PERIOD_MS);
+        espDelayAck(100);
         loop++;
     }
 
@@ -96,6 +93,17 @@ void WifiDevice::scan(bool passive, bool async)
     {
         WiFi.scanNetworks(async);
     }
+
+    while (_foundNetworks == 0 && loop < 50)
+    {
+        espDelayAck(100);
+        loop++;
+    }
+
+    if (_openAP && _foundNetworks == 0)
+    {
+        finalizeScan();
+    }
 }
 
 void WifiDevice::openAP()
@@ -105,17 +113,9 @@ void WifiDevice::openAP()
         Log->println("Starting AP with SSID NukiHub and Password NukiHubESP32");
         _startAP = false;
         WiFi.mode(WIFI_AP);
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(500 / portTICK_PERIOD_MS);
+        espDelayAck(500);
         WiFi.softAPsetHostname(_hostname.c_str());
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(500 / portTICK_PERIOD_MS);
+        espDelayAck(500);
         WiFi.softAP("NukiHub", "NukiHubESP32");
 
         //if(MDNS.begin(_hostname.c_str())){
@@ -129,11 +129,7 @@ bool WifiDevice::connect()
     int loop = 0;
     while (!_wifiClientStarted && loop < 50)
     {
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(100 / portTICK_PERIOD_MS);
+        espDelayAck(100);
         loop++;
     }
 
@@ -198,11 +194,7 @@ bool WifiDevice::connect()
     while(!isConnected() && loop < 600)
     {
         Log->print(".");
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(25 / portTICK_PERIOD_MS);
+        espDelayAck(25);
         loop++;
     }
     Log->println("");
@@ -214,11 +206,7 @@ bool WifiDevice::connect()
         if(_preferences->getBool(preference_restart_on_disconnect, false) && (espMillis() > 60000))
         {
             Log->println("Restart on disconnect watchdog triggered, rebooting");
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(100 / portTICK_PERIOD_MS);
+            espDelayAck(100);
             restartEsp(RestartReason::RestartOnDisconnectWatchdog);
         }
         else
@@ -238,15 +226,40 @@ bool WifiDevice::isWifiConfigured() const
     return ssid.length() > 0 && pass.length() > 0;
 }
 
+void WifiDevice::finalizeScan()
+{
+    _foundNetworks = WiFi.scanComplete();
+
+    for (int i = 0; i < _foundNetworks; i++)
+    {
+        Log->println(String("SSID ") + WiFi.SSID(i) + String(" found with RSSI: ") +
+                     String(WiFi.RSSI(i)) + String(("(")) +
+                     String(constrain((100.0 + WiFi.RSSI(i)) * 2, 0, 100)) +
+                     String(" %) and BSSID: ") + WiFi.BSSIDstr(i) +
+                     String(" and channel: ") + String(WiFi.channel(i)));
+    }
+
+    if (_openAP)
+    {
+        openAP();
+    }
+    else if (_foundNetworks > 0 || _preferences->getBool(preference_find_best_rssi, false))
+    {
+        esp_wifi_scan_stop();
+        connect();
+    }
+    else
+    {
+        Log->println("No networks found, restarting scan");
+        scan(false, true);
+    }
+}
+
 void WifiDevice::reconfigure()
 {
     _preferences->putString(preference_wifi_ssid, "");
     _preferences->putString(preference_wifi_pass, "");
-    if (esp_task_wdt_status(NULL) == ESP_OK)
-    {
-        esp_task_wdt_reset();
-    }
-    vTaskDelay(200 / portTICK_PERIOD_MS);
+    espDelayAck(200);
     restartEsp(RestartReason::ReconfigureWifi);
 }
 
@@ -304,31 +317,7 @@ void WifiDevice::onWifiEvent(const WiFiEvent_t &event, const WiFiEventInfo_t &in
         break;
     case ARDUINO_EVENT_WIFI_SCAN_DONE:
         Log->println("Completed scan for access points");
-        _foundNetworks = WiFi.scanComplete();
-
-        for (int i = 0; i < _foundNetworks; i++)
-        {
-            Log->println(String("SSID ") + WiFi.SSID(i) + String(" found with RSSI: ") +
-                         String(WiFi.RSSI(i)) + String(("(")) +
-                         String(constrain((100.0 + WiFi.RSSI(i)) * 2, 0, 100)) +
-                         String(" %) and BSSID: ") + WiFi.BSSIDstr(i) +
-                         String(" and channel: ") + String(WiFi.channel(i)));
-        }
-
-        if (_openAP)
-        {
-            openAP();
-        }
-        else if (_foundNetworks > 0 || _preferences->getBool(preference_find_best_rssi, false))
-        {
-            esp_wifi_scan_stop();
-            connect();
-        }
-        else
-        {
-            Log->println("No networks found, restarting scan");
-            scan(false, true);
-        }
+        finalizeScan();
         break;
     case ARDUINO_EVENT_WIFI_STA_START:
         Log->println("WiFi client started");

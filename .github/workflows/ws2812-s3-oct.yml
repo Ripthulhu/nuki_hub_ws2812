@@ -25,13 +25,15 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Apply WS2812 patch
-        run: git apply patches/ws2812-status-led/*.patch
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
+      - name: Check fork compatibility contracts
+        run: |
+          python3 test/check_fork.py
+          python3 test/check_gpio_runtime.py
 
       - name: Cache PlatformIO
         uses: actions/cache@v4
@@ -61,17 +63,20 @@ jobs:
       - name: Check OTA image size
         run: |
           python3 - <<'PY'
+          import csv
           from pathlib import Path
 
-          slot_size = 0x260000
-          artifact = Path("release/esp32s3oct/nuki_hub_esp32s3oct.bin")
-          size = artifact.stat().st_size
-          margin = slot_size - size
-          print(f"{artifact}: {size} bytes")
-          print(f"OTA slot budget: {slot_size} bytes")
-          print(f"Margin: {margin} bytes")
-          if size > slot_size:
-              raise SystemExit("Firmware exceeds the esp32-s3-oct OTA slot budget")
+          rows = csv.reader(line for line in Path("partitions.csv").read_text().splitlines()
+                            if line.strip() and not line.lstrip().startswith("#"))
+          slots = {row[2].strip(): int(row[4].strip(), 0) for row in rows if row[1].strip() == "app"}
+          for subtype, filename in (("ota_0", "nuki_hub_esp32s3oct.bin"),
+                                    ("ota_1", "nuki_hub_updater_esp32s3oct.bin")):
+              artifact = Path("release/esp32s3oct") / filename
+              size = artifact.stat().st_size
+              margin = slots[subtype] - size
+              print(f"{artifact}: {size} bytes; {subtype} margin: {margin} bytes")
+              if size <= 0 or margin < 0:
+                  raise SystemExit(f"Invalid OTA image size: {artifact}")
           PY
 
       - name: Upload esp32-s3-oct artifact

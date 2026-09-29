@@ -232,61 +232,49 @@ bool NukiOpenerWrapper::hasConnected()
     return _hasConnected;
 }
 
-void NukiOpenerWrapper::update()
+bool NukiOpenerWrapper::checkPaired()
 {
-    wdt_hal_context_t rtc_wdt_ctx = RWDT_HAL_CONTEXT_DEFAULT();
-    wdt_hal_write_protect_disable(&rtc_wdt_ctx);
-    wdt_hal_feed(&rtc_wdt_ctx);
-    wdt_hal_write_protect_enable(&rtc_wdt_ctx);
-    if(!_paired)
+    if (_paired) return true;
+
+    Log->println("Nuki opener start pairing");
+    _network->publishBleAddress("");
+
+    Nuki::AuthorizationIdType idType = _preferences->getBool(preference_register_opener_as_app) ?
+                                       Nuki::AuthorizationIdType::App :
+                                       Nuki::AuthorizationIdType::Bridge;
+
+    if(_nukiOpener.pairNuki(idType) == NukiOpener::PairingResult::Success)
     {
-        Log->println("Nuki opener start pairing");
-        _network->publishBleAddress("");
-
-        Nuki::AuthorizationIdType idType = _preferences->getBool(preference_register_opener_as_app) ?
-                                           Nuki::AuthorizationIdType::App :
-                                           Nuki::AuthorizationIdType::Bridge;
-
-        if(_nukiOpener.pairNuki(idType) == NukiOpener::PairingResult::Success)
-        {
-            Log->println("Nuki opener paired");
-            _paired = true;
-            _network->publishBleAddress(_nukiOpener.getBleAddress().toString());
-        }
-        else
-        {
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(200 / portTICK_PERIOD_MS);
-            return;
-        }
+        Log->println("Nuki opener paired");
+        _network->publishBleAddress(_nukiOpener.getBleAddress().toString());
+        return true;
     }
 
+    espDelayAck(200);
+
+    return false;
+}
+
+void NukiOpenerWrapper::checkRestartByBeacon(const int64_t& ts)
+{
     int64_t lastReceivedBeaconTs = _nukiOpener.getLastReceivedBeaconTs();
-    int64_t ts = espMillis();
-    uint8_t queryCommands = _network->queryCommands();
 
     if(_restartBeaconTimeout > 0 &&
-            ts > 60000 &&
-            lastReceivedBeaconTs > 0 &&
-            _disableBleWatchdogTs < ts &&
-            (ts - lastReceivedBeaconTs > _restartBeaconTimeout * 1000))
+        ts > 60000 &&
+        lastReceivedBeaconTs > 0 &&
+        _disableBleWatchdogTs < ts &&
+        (ts - lastReceivedBeaconTs > _restartBeaconTimeout * 1000))
     {
         Log->print("No BLE beacon received from the opener for ");
         Log->print((ts - lastReceivedBeaconTs) / 1000);
         Log->println(" seconds, signalling to restart BLE controller.");
-        if (esp_task_wdt_status(NULL) == ESP_OK)
-        {
-            esp_task_wdt_reset();
-        }
-        vTaskDelay(200 / portTICK_PERIOD_MS);
+        espDelayAck(200);
         _restartController = 2;
     }
+}
 
-    _nukiOpener.updateConnectionState();
-
+void NukiOpenerWrapper::checkLockAction(const int64_t& ts)
+{
     if(_nextLockAction != (NukiOpener::LockAction)0xff)
     {
         int retryCount = 0;
@@ -328,6 +316,87 @@ void NukiOpenerWrapper::update()
             _nextLockAction = (NukiOpener::LockAction) 0xff;
         }
     }
+}
+
+void NukiOpenerWrapper::checkQueries(const int64_t& ts, const uint8_t& queryCommands)
+{
+    if(_statusUpdated) return;
+
+    if(_nextBatteryReportTs == 0 || ts > _nextBatteryReportTs || (queryCommands & QUERY_COMMAND_BATTERY) > 0)
+    {
+        _nextBatteryReportTs = ts + _intervalBattery * 1000;
+        updateBatteryState();
+    }
+    if(_nextConfigUpdateTs == 0 || ts > _nextConfigUpdateTs || (queryCommands & QUERY_COMMAND_CONFIG) > 0)
+    {
+        _nextConfigUpdateTs = ts + _intervalConfig * 1000;
+        updateConfig();
+    }
+    if(_waitAuthLogUpdateTs != 0 && ts > _waitAuthLogUpdateTs)
+    {
+        _waitAuthLogUpdateTs = 0;
+        updateAuthData(true);
+    }
+    if(_waitKeypadUpdateTs != 0 && ts > _waitKeypadUpdateTs)
+    {
+        _waitKeypadUpdateTs = 0;
+        updateKeypad(true);
+    }
+    if(_preferences->getBool(preference_update_time, false) && ts > (120 * 1000) && ts > _nextTimeUpdateTs)
+    {
+        _nextTimeUpdateTs = ts + (12 * 60 * 60 * 1000);
+        updateTime();
+    }
+    if(_waitTimeControlUpdateTs != 0 && ts > _waitTimeControlUpdateTs)
+    {
+        _waitTimeControlUpdateTs = 0;
+        updateTimeControl(true);
+    }
+    if(_waitAuthUpdateTs != 0 && ts > _waitAuthUpdateTs)
+    {
+        _waitAuthUpdateTs = 0;
+        updateAuth(true);
+    }
+    if(_hassEnabled && _nukiConfigValid && _nukiAdvancedConfigValid && !_hassSetupCompleted)
+    {
+        _network->setupHASS(2, _nukiConfig.nukiId, (char*)_nukiConfig.name, _firmwareVersion.c_str(), _hardwareVersion.c_str(), false, hasKeypad());
+        _hassSetupCompleted = true;
+    }
+    if(_rssiPublishInterval > 0 && (_nextRssiTs == 0 || ts > _nextRssiTs))
+    {
+        _nextRssiTs = ts + _rssiPublishInterval;
+
+        int rssi = _nukiOpener.getRssi();
+        if(rssi != _lastRssi)
+        {
+            _network->publishRssi(rssi);
+            _lastRssi = rssi;
+        }
+    }
+    if(hasKeypad() && _keypadEnabled && (_nextKeypadUpdateTs == 0 || ts > _nextKeypadUpdateTs || (queryCommands & QUERY_COMMAND_KEYPAD) > 0))
+    {
+        _nextKeypadUpdateTs = ts + _intervalKeypad * 1000;
+        updateKeypad(false);
+    }
+}
+
+void NukiOpenerWrapper::update()
+{
+    wdt_hal_context_t rtc_wdt_ctx = RWDT_HAL_CONTEXT_DEFAULT();
+    wdt_hal_write_protect_disable(&rtc_wdt_ctx);
+    wdt_hal_feed(&rtc_wdt_ctx);
+    wdt_hal_write_protect_enable(&rtc_wdt_ctx);
+
+    _paired = checkPaired();
+    if (!_paired) return;
+
+    int64_t ts = espMillis();
+    uint8_t queryCommands = _network->queryCommands();
+
+    checkRestartByBeacon(ts);
+    _nukiOpener.updateConnectionState();
+    checkLockAction(ts);
+
     if(_statusUpdated || _nextLockStateUpdateTs == 0 || ts >= _nextLockStateUpdateTs || (queryCommands & QUERY_COMMAND_LOCKSTATE) > 0)
     {
         _nextLockStateUpdateTs = ts + _intervalLockstate * 1000;
@@ -336,74 +405,12 @@ void NukiOpenerWrapper::update()
 
         if(_statusUpdated)
         {
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(500 / portTICK_PERIOD_MS);
+            espDelayAck(500);
         }
     }
     if(_network->mqttConnectionState() == 2)
     {
-        if(!_statusUpdated)
-        {
-            if(_nextBatteryReportTs == 0 || ts > _nextBatteryReportTs || (queryCommands & QUERY_COMMAND_BATTERY) > 0)
-            {
-                _nextBatteryReportTs = ts + _intervalBattery * 1000;
-                updateBatteryState();
-            }
-            if(_nextConfigUpdateTs == 0 || ts > _nextConfigUpdateTs || (queryCommands & QUERY_COMMAND_CONFIG) > 0)
-            {
-                _nextConfigUpdateTs = ts + _intervalConfig * 1000;
-                updateConfig();
-            }
-            if(_waitAuthLogUpdateTs != 0 && ts > _waitAuthLogUpdateTs)
-            {
-                _waitAuthLogUpdateTs = 0;
-                updateAuthData(true);
-            }
-            if(_waitKeypadUpdateTs != 0 && ts > _waitKeypadUpdateTs)
-            {
-                _waitKeypadUpdateTs = 0;
-                updateKeypad(true);
-            }
-            if(_preferences->getBool(preference_update_time, false) && ts > (120 * 1000) && ts > _nextTimeUpdateTs)
-            {
-                _nextTimeUpdateTs = ts + (12 * 60 * 60 * 1000);
-                updateTime();
-            }
-            if(_waitTimeControlUpdateTs != 0 && ts > _waitTimeControlUpdateTs)
-            {
-                _waitTimeControlUpdateTs = 0;
-                updateTimeControl(true);
-            }
-            if(_waitAuthUpdateTs != 0 && ts > _waitAuthUpdateTs)
-            {
-                _waitAuthUpdateTs = 0;
-                updateAuth(true);
-            }
-            if(_hassEnabled && _nukiConfigValid && _nukiAdvancedConfigValid && !_hassSetupCompleted)
-            {
-                _network->setupHASS(2, _nukiConfig.nukiId, (char*)_nukiConfig.name, _firmwareVersion.c_str(), _hardwareVersion.c_str(), false, hasKeypad());
-                _hassSetupCompleted = true;
-            }
-            if(_rssiPublishInterval > 0 && (_nextRssiTs == 0 || ts > _nextRssiTs))
-            {
-                _nextRssiTs = ts + _rssiPublishInterval;
-
-                int rssi = _nukiOpener.getRssi();
-                if(rssi != _lastRssi)
-                {
-                    _network->publishRssi(rssi);
-                    _lastRssi = rssi;
-                }
-            }
-            if(hasKeypad() && _keypadEnabled && (_nextKeypadUpdateTs == 0 || ts > _nextKeypadUpdateTs || (queryCommands & QUERY_COMMAND_KEYPAD) > 0))
-            {
-                _nextKeypadUpdateTs = ts + _intervalKeypad * 1000;
-                updateKeypad(false);
-            }
-        }
+        checkQueries(ts, queryCommands);
 
         if(_clearAuthData)
         {
@@ -531,6 +538,25 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
     _retryLockstateCount = 0;
 
     const NukiOpener::LockState& lockState = _keyTurnerState.lockState;
+
+    char openerStateStr[20];
+    if(lockState == NukiOpener::LockState::Opening || lockState == NukiOpener::LockState::Open)
+    {
+        lockstateToString(lockState, openerStateStr);
+    }
+    else if(_keyTurnerState.nukiState == NukiOpener::State::ContinuousMode)
+    {
+        snprintf(openerStateStr, sizeof(openerStateStr), "CM active");
+    }
+    else if(lockState == NukiOpener::LockState::RTOactive)
+    {
+        snprintf(openerStateStr, sizeof(openerStateStr), "RTO active");
+    }
+    else
+    {
+        lockstateToString(lockState, openerStateStr);
+    }
+    _gpio->setStatusDisplayOpenerStatus(openerStateStr);
 
     if(lockState != _lastKeyTurnerState.lockState)
     {
@@ -764,11 +790,7 @@ void NukiOpenerWrapper::updateAuthData(bool retrieved)
         if(result == Nuki::CmdResult::Success)
         {
             _waitAuthLogUpdateTs = espMillis() + 5000;
-            if (esp_task_wdt_status(NULL) == ESP_OK)
-            {
-                esp_task_wdt_reset();
-            }
-            vTaskDelay(100 / portTICK_PERIOD_MS);
+            espDelayAck(100);
 
             std::list<NukiOpener::LogEntry> log;
             _nukiOpener.getLogEntries(&log);
@@ -2010,6 +2032,7 @@ void NukiOpenerWrapper::gpioActionCallback(const GpioAction &action, const int& 
     }
 }
 
+
 void NukiOpenerWrapper::onKeypadCommandReceived(const char *command, const uint &id, const String &name, const String &code, const int& enabled)
 {
     if(_disableNonJSON)
@@ -2553,11 +2576,7 @@ void NukiOpenerWrapper::onKeypadJsonCommandReceived(const char *value)
 
                         if(resultKp == Nuki::CmdResult::Success)
                         {
-                            if (esp_task_wdt_status(NULL) == ESP_OK)
-                            {
-                                esp_task_wdt_reset();
-                            }
-                            vTaskDelay(5000 / portTICK_PERIOD_MS);
+                            espDelayAck(5000);
                             std::list<NukiOpener::KeypadEntry> entries;
                             _nukiOpener.getKeypadEntries(&entries);
 
@@ -2923,11 +2942,7 @@ void NukiOpenerWrapper::onTimeControlCommandReceived(const char *value)
 
                     if(resultTc == Nuki::CmdResult::Success)
                     {
-                        if (esp_task_wdt_status(NULL) == ESP_OK)
-                        {
-                            esp_task_wdt_reset();
-                        }
-                        vTaskDelay(5000 / portTICK_PERIOD_MS);
+                        espDelayAck(5000);
                         std::list<NukiOpener::TimeControlEntry> timeControlEntries;
                         _nukiOpener.getTimeControlEntries(&timeControlEntries);
 
@@ -3383,11 +3398,7 @@ void NukiOpenerWrapper::onAuthCommandReceived(const char *value)
 
                     if(resultAuth == Nuki::CmdResult::Success)
                     {
-                        if (esp_task_wdt_status(NULL) == ESP_OK)
-                        {
-                            esp_task_wdt_reset();
-                        }
-                        vTaskDelay(5000 / portTICK_PERIOD_MS);
+                        espDelayAck(5000);
                         std::list<NukiOpener::AuthorizationEntry> entries;
                         _nukiOpener.getAuthorizationEntries(&entries);
 
@@ -3687,21 +3698,6 @@ void NukiOpenerWrapper::updateGpioOutputs()
     _gpio->setWs2812TriggerState(Ws2812Trigger::RtoActive, rtoActive);
     _gpio->setWs2812TriggerState(Ws2812Trigger::CmActive, cmActive);
     _gpio->setWs2812TriggerState(Ws2812Trigger::RtoOrCmActive, rtoActive || cmActive);
-
-    char openerStateStr[20];
-    if(cmActive)
-    {
-        snprintf(openerStateStr, sizeof(openerStateStr), "CM active");
-    }
-    else if(rtoActive)
-    {
-        snprintf(openerStateStr, sizeof(openerStateStr), "RTO active");
-    }
-    else
-    {
-        lockstateToString(lockState, openerStateStr);
-    }
-    _gpio->setStatusDisplayOpenerStatus(openerStateStr);
 
     for(const auto& entry : pinConfiguration)
     {
