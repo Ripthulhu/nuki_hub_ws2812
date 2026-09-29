@@ -4,6 +4,10 @@
 #include <functional>
 #include <Preferences.h>
 #include <vector>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "Ws2812StatusLed.h"
+#include "Ssd1306StatusDisplay.h"
 
 enum class PinRole
 {
@@ -32,7 +36,9 @@ enum class PinRole
     OutputHighMqttConnected,
     OutputHighNetworkConnected,
     OutputHighBluetoothCommError,
-    OutputHighBluetoothComm
+    OutputHighBluetoothComm,
+    Ws2812Data,
+    Ssd1306I2c
 };
 
 enum class GpioAction
@@ -81,6 +87,18 @@ public:
 
     const std::vector<PinRole>& getAllRoles() const;
 
+    void update();
+    void reloadWs2812();
+    void testWs2812();
+    void triggerWs2812(Ws2812Trigger trigger);
+    void setWs2812TriggerState(Ws2812Trigger trigger, bool active);
+    void reloadStatusDisplay();
+    void testStatusDisplay();
+    void setStatusDisplayConnectivity(bool networkConnected, bool mqttConnected);
+    void setStatusDisplayLockStatus(const char* status);
+    void setStatusDisplayOpenerStatus(const char* status);
+    void triggerStatusDisplayDoorbell(bool locked);
+
     void setPinOutput(const uint8_t& pin, const uint8_t& state);
     void setPins();
 
@@ -90,13 +108,15 @@ private:
     bool IRAM_ATTR isTriggered(const PinEntry& pinEntry);
     GpioAction IRAM_ATTR getGpioAction(const PinRole& role) const;
     static void IRAM_ATTR isrOnTimer();
+    static void ws2812Task(void* parameter);
+    void startWs2812Task();
 
 #if defined(CONFIG_IDF_TARGET_ESP32C3)
     //Based on https://docs.espressif.com/projects/esp-idf/en/latest/esp32c3/api-reference/peripherals/gpio.html and https://www.espressif.com/sites/default/files/documentation/esp32-c3_datasheet_en.pdf
     const std::vector<uint8_t> _availablePins = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 18, 19, 20, 21 };
 #elif defined(CONFIG_IDF_TARGET_ESP32S3)
     //Based on https://github.com/atomic14/esp32-s3-pinouts?tab=readme-ov-file and https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/api-reference/peripherals/gpio.html and https://www.espressif.com/sites/default/files/documentation/esp32-s3_datasheet_en.pdf
-    const std::vector<uint8_t> _availablePins = { 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 38, 39, 40, 41, 42 };
+    const std::vector<uint8_t> _availablePins = { 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 38, 39, 40, 41, 42, 47, 48 };
 #elif defined(CONFIG_IDF_TARGET_ESP32C5)
     //Based on https://docs.espressif.com/projects/esp-idf/en/latest/esp32c5/api-reference/peripherals/gpio.html and https://www.espressif.com/sites/default/files/documentation/esp32-c5_datasheet_en.pdf
     const std::vector<uint8_t> _availablePins = { 0, 1, 3, 4, 5, 6, 8, 9, 10, 11, 12, 15, 23, 24, 26 };
@@ -142,6 +162,8 @@ private:
         PinRole::GeneralInputPullDown,
         PinRole::GeneralInputPullUp,
         PinRole::GeneralOutput,
+        PinRole::Ws2812Data,
+        PinRole::Ssd1306I2c,
         PinRole::Ethernet
     };
 
@@ -153,8 +175,11 @@ private:
 
     std::vector<uint8_t> _triggerState;
     hw_timer_t* timer = nullptr;
+    TaskHandle_t _ws2812Task = nullptr;
 
     bool _first = true;
 
     Preferences* _preferences = nullptr;
+    Ws2812StatusLed* _ws2812 = nullptr;
+    Ssd1306StatusDisplay* _statusDisplay = nullptr;
 };

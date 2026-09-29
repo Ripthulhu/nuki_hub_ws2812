@@ -12,6 +12,7 @@
 #include "esp_sntp.h"
 #include "util/NukiOpenerHelper.h"
 #include "util/NukiHelper.h"
+#include <stdio.h>
 
 NukiOpenerWrapper* nukiOpenerInst;
 Preferences* nukiOpenerPreferences = nullptr;
@@ -546,6 +547,8 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
             _lastKeyTurnerState.lockState != NukiOpener::LockState::Opening)
     {
         Log->println("Nuki opener: Ring detected (CM)");
+        _gpio->triggerWs2812(Ws2812Trigger::DoorbellRing);
+        _gpio->triggerStatusDisplayDoorbell(false);
         _network->publishRing(false);
     }
     else if((!isPinValid() || !_publishAuthData) &&
@@ -556,6 +559,8 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
             _lastKeyTurnerState.lockState == NukiOpener::LockState::RTOactive)
     {
         Log->println("Nuki opener: Ring detected (RTO)");
+        _gpio->triggerWs2812(Ws2812Trigger::DoorbellRing);
+        _gpio->triggerStatusDisplayDoorbell(false);
         _network->publishRing(false);
     }
     else if((!isPinValid() || !_publishAuthData) &&
@@ -565,6 +570,8 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
             _lastKeyTurnerState.nukiState == _keyTurnerState.nukiState)
     {
         Log->println("Nuki opener: Ring detected");
+        _gpio->triggerWs2812(Ws2812Trigger::DoorbellRing);
+        _gpio->triggerStatusDisplayDoorbell(true);
         _network->publishRing(true);
     }
     else
@@ -3676,6 +3683,25 @@ void NukiOpenerWrapper::updateGpioOutputs()
 
     bool rtoActive = _keyTurnerState.lockState == LockState::RTOactive;
     bool cmActive = _keyTurnerState.nukiState == State::ContinuousMode;
+
+    _gpio->setWs2812TriggerState(Ws2812Trigger::RtoActive, rtoActive);
+    _gpio->setWs2812TriggerState(Ws2812Trigger::CmActive, cmActive);
+    _gpio->setWs2812TriggerState(Ws2812Trigger::RtoOrCmActive, rtoActive || cmActive);
+
+    char openerStateStr[20];
+    if(cmActive)
+    {
+        snprintf(openerStateStr, sizeof(openerStateStr), "CM active");
+    }
+    else if(rtoActive)
+    {
+        snprintf(openerStateStr, sizeof(openerStateStr), "RTO active");
+    }
+    else
+    {
+        lockstateToString(lockState, openerStateStr);
+    }
+    _gpio->setStatusDisplayOpenerStatus(openerStateStr);
 
     for(const auto& entry : pinConfiguration)
     {

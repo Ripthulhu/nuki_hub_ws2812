@@ -7,6 +7,7 @@ dependencies:
     version: 25af28bcad1d3c42f76bfc6e73bea3f833a4ef6d
     
   espressif/libsodium: "^1.0.20~2"
+  espressif/led_strip: "^3.0.3"
 
   espressif/esp_hosted:
     version: "*"

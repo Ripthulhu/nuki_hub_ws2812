@@ -1,0 +1,1262 @@
+diff --git a/src/Gpio.cpp b/src/Gpio.cpp
+index 075b3bf..7f0503b 100644
+--- a/src/Gpio.cpp
++++ b/src/Gpio.cpp
+@@ -18,6 +18,7 @@ Gpio::Gpio(Preferences* preferences)
+ {
+     _inst = this;
+     _ws2812 = new Ws2812StatusLed(preferences);
++    _statusDisplay = new Ssd1306StatusDisplay(preferences);
+     _inst->init();
+ }
+ 
+@@ -125,6 +126,10 @@ void Gpio::init()
+     {
+         _inst->_ws2812->begin();
+     }
++    if(_inst->_statusDisplay != nullptr)
++    {
++        _inst->_statusDisplay->begin();
++    }
+     _inst->startWs2812Task();
+ 
+     _inst->setPins();
+@@ -149,6 +154,10 @@ void Gpio::ws2812Task(void* parameter)
+         {
+             gpio->_ws2812->update();
+         }
++        if(gpio != nullptr && gpio->_statusDisplay != nullptr)
++        {
++            gpio->_statusDisplay->update();
++        }
+         vTaskDelay(pdMS_TO_TICKS(10));
+     }
+ }
+@@ -216,6 +225,7 @@ void Gpio::setPins()
+             pinMode(entry.pin, OUTPUT);
+             break;
+         case PinRole::Ws2812Data:
++        case PinRole::Ssd1306I2c:
+         case PinRole::Ethernet:
+         default:
+             break;
+@@ -271,10 +281,6 @@ void Gpio::loadPinConfiguration()
+ 
+         if(std::find(disabledPins.begin(), disabledPins.end(), entry.pin) == disabledPins.end())
+         {
+-            if(entry.role == PinRole::Ethernet)
+-            {
+-                entry.role = PinRole::Disabled;
+-            }
+             entry.role = (PinRole) serialized[(i * 2 + 1)];
+             Log->println("Not found in Ethernet disabled pins");
+             Log->print("Role: ");
+@@ -282,7 +288,16 @@ void Gpio::loadPinConfiguration()
+         }
+         else
+         {
+-            entry.role = PinRole::Ethernet;
++            if(_preferences->getBool(preference_ssd1306_enabled, false) &&
++                    (entry.pin == _preferences->getInt(preference_ssd1306_sda, -1) ||
++                     entry.pin == _preferences->getInt(preference_ssd1306_scl, -1)))
++            {
++                entry.role = PinRole::Ssd1306I2c;
++            }
++            else
++            {
++                entry.role = PinRole::Ethernet;
++            }
+             Log->println("Found in Ethernet disabled pins");
+             Log->print("Role: ");
+             Log->println(getRoleDescription(entry.role));
+@@ -293,6 +308,10 @@ void Gpio::loadPinConfiguration()
+             {
+                 _preferences->putInt(preference_ws2812_gpio, entry.pin);
+             }
++            else if(entry.role == PinRole::Ssd1306I2c)
++            {
++                // I2C display pins are configured through dedicated SSD1306 settings.
++            }
+             else
+             {
+                 _pinConfiguration.push_back(entry);
+@@ -409,6 +428,20 @@ const std::vector<int> Gpio::getDisabledPins() const
+         break;
+     }
+ 
++    if(_preferences->getBool(preference_ssd1306_enabled, false))
++    {
++        int sdaPin = _preferences->getInt(preference_ssd1306_sda, -1);
++        int sclPin = _preferences->getInt(preference_ssd1306_scl, -1);
++        if(sdaPin >= 0 && sdaPin < GPIO_NUM_MAX)
++        {
++            disabledPins.push_back(sdaPin);
++        }
++        if(sclPin >= 0 && sclPin < GPIO_NUM_MAX && sclPin != sdaPin)
++        {
++            disabledPins.push_back(sclPin);
++        }
++    }
++
+     Log->print("GPIO Boot button and Ethernet disabled pins:");
+     for_each_n(disabledPins.begin(), disabledPins.size(),
+                [](int x)
+@@ -447,15 +480,24 @@ void Gpio::savePinConfiguration(const std::vector<PinEntry> &pinConfiguration)
+         if(std::find(disabledPins.begin(), disabledPins.end(), entry.pin) != disabledPins.end())
+         {
+             serialized[i * 2] = entry.pin;
+-            serialized[i * 2 + 1] = (int8_t)PinRole::Ethernet;
++            if(_preferences->getBool(preference_ssd1306_enabled, false) &&
++                    (entry.pin == _preferences->getInt(preference_ssd1306_sda, -1) ||
++                     entry.pin == _preferences->getInt(preference_ssd1306_scl, -1)))
++            {
++                serialized[i * 2 + 1] = (int8_t)PinRole::Ssd1306I2c;
++            }
++            else
++            {
++                serialized[i * 2 + 1] = (int8_t)PinRole::Ethernet;
++            }
+             Log->println("Found in Ethernet disabled pins");
+             Log->print("Role: ");
+-            Log->println(getRoleDescription(PinRole::Ethernet));
++            Log->println(getRoleDescription((PinRole)serialized[i * 2 + 1]));
+ 
+         }
+         else
+         {
+-            if(entry.role != PinRole::Disabled && entry.role != PinRole::Ethernet && entry.role != PinRole::Ws2812Data)
++            if(entry.role != PinRole::Disabled && entry.role != PinRole::Ethernet && entry.role != PinRole::Ws2812Data && entry.role != PinRole::Ssd1306I2c)
+             {
+                 serialized[i * 2] = entry.pin;
+                 serialized[i * 2 + 1] = (int8_t) entry.role;
+@@ -469,6 +511,7 @@ void Gpio::savePinConfiguration(const std::vector<PinEntry> &pinConfiguration)
+     _preferences->putInt(preference_ws2812_gpio, ws2812Pin);
+     _preferences->putBytes(preference_gpio_configuration, serialized, sizeof(serialized));
+     reloadWs2812();
++    reloadStatusDisplay();
+ }
+ 
+ const std::vector<PinEntry> &Gpio::pinConfiguration() const
+@@ -483,6 +526,13 @@ const PinRole Gpio::getPinRole(const int &pin) const
+         return PinRole::Ws2812Data;
+     }
+ 
++    if(pin >= 0 && _preferences->getBool(preference_ssd1306_enabled, false) &&
++            (pin == _preferences->getInt(preference_ssd1306_sda, -1) ||
++             pin == _preferences->getInt(preference_ssd1306_scl, -1)))
++    {
++        return PinRole::Ssd1306I2c;
++    }
++
+     for(const auto& pinEntry : _pinConfiguration)
+     {
+         if(pinEntry.pin == pin)
+@@ -566,6 +616,8 @@ String Gpio::getRoleDescription(const PinRole& role) const
+         return "Output: High on bluetooth communication error";
+     case PinRole::Ws2812Data:
+         return "WS2812/NeoPixel data";
++    case PinRole::Ssd1306I2c:
++        return "SSD1306 I2C";
+     default:
+         return "Unknown";
+     }
+@@ -617,6 +669,7 @@ GpioAction Gpio::getGpioAction(const PinRole &role) const
+     case PinRole::OutputHighBluetoothComm:
+     case PinRole::OutputHighBluetoothCommError:
+     case PinRole::Ws2812Data:
++    case PinRole::Ssd1306I2c:
+     default:
+         return GpioAction::None;
+     }
+@@ -654,6 +707,34 @@ void Gpio::getConfigurationText(String& text, const std::vector<PinEntry>& pinCo
+         text.concat(getRoleDescription(PinRole::Ws2812Data));
+         text.concat(linebreak);
+     }
++
++    if(_preferences->getBool(preference_ssd1306_enabled, false))
++    {
++        int sdaPin = _preferences->getInt(preference_ssd1306_sda, -1);
++        int sclPin = _preferences->getInt(preference_ssd1306_scl, -1);
++        if(sdaPin > -1)
++        {
++            text.concat("GPIO ");
++            text.concat(sdaPin);
++            if(sdaPin < 10)
++            {
++                text.concat(' ');
++            }
++            text.concat(": SSD1306 I2C SDA");
++            text.concat(linebreak);
++        }
++        if(sclPin > -1)
++        {
++            text.concat("GPIO ");
++            text.concat(sclPin);
++            if(sclPin < 10)
++            {
++                text.concat(' ');
++            }
++            text.concat(": SSD1306 I2C SCL");
++            text.concat(linebreak);
++        }
++    }
+ }
+ 
+ const std::vector<PinRole>& Gpio::getAllRoles() const
+@@ -680,6 +761,10 @@ void Gpio::update()
+     {
+         _ws2812->update();
+     }
++    if(_statusDisplay != nullptr)
++    {
++        _statusDisplay->update();
++    }
+ }
+ 
+ void Gpio::reloadWs2812()
+@@ -690,6 +775,14 @@ void Gpio::reloadWs2812()
+     }
+ }
+ 
++void Gpio::reloadStatusDisplay()
++{
++    if(_statusDisplay != nullptr)
++    {
++        _statusDisplay->reload();
++    }
++}
++
+ void Gpio::testWs2812()
+ {
+     if(_ws2812 != nullptr)
+@@ -698,6 +791,14 @@ void Gpio::testWs2812()
+     }
+ }
+ 
++void Gpio::testStatusDisplay()
++{
++    if(_statusDisplay != nullptr)
++    {
++        _statusDisplay->test();
++    }
++}
++
+ void Gpio::triggerWs2812(Ws2812Trigger trigger)
+ {
+     if(_ws2812 != nullptr)
+@@ -706,6 +807,38 @@ void Gpio::triggerWs2812(Ws2812Trigger trigger)
+     }
+ }
+ 
++void Gpio::setStatusDisplayConnectivity(bool networkConnected, bool mqttConnected)
++{
++    if(_statusDisplay != nullptr)
++    {
++        _statusDisplay->setConnectivity(networkConnected, mqttConnected);
++    }
++}
++
++void Gpio::setStatusDisplayLockStatus(const char* status)
++{
++    if(_statusDisplay != nullptr)
++    {
++        _statusDisplay->setLockStatus(status);
++    }
++}
++
++void Gpio::setStatusDisplayOpenerStatus(const char* status)
++{
++    if(_statusDisplay != nullptr)
++    {
++        _statusDisplay->setOpenerStatus(status);
++    }
++}
++
++void Gpio::triggerStatusDisplayDoorbell(bool locked)
++{
++    if(_statusDisplay != nullptr)
++    {
++        _statusDisplay->triggerDoorbell(locked);
++    }
++}
++
+ void Gpio::setWs2812TriggerState(Ws2812Trigger trigger, bool active)
+ {
+     if(_ws2812 != nullptr)
+diff --git a/src/Gpio.h b/src/Gpio.h
+index 7cdae79..f90e554 100644
+--- a/src/Gpio.h
++++ b/src/Gpio.h
+@@ -7,6 +7,7 @@
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+ #include "Ws2812StatusLed.h"
++#include "Ssd1306StatusDisplay.h"
+ 
+ enum class PinRole
+ {
+@@ -36,7 +37,8 @@ enum class PinRole
+     OutputHighNetworkConnected,
+     OutputHighBluetoothCommError,
+     OutputHighBluetoothComm,
+-    Ws2812Data
++    Ws2812Data,
++    Ssd1306I2c
+ };
+ 
+ enum class GpioAction
+@@ -90,6 +92,12 @@ public:
+     void testWs2812();
+     void triggerWs2812(Ws2812Trigger trigger);
+     void setWs2812TriggerState(Ws2812Trigger trigger, bool active);
++    void reloadStatusDisplay();
++    void testStatusDisplay();
++    void setStatusDisplayConnectivity(bool networkConnected, bool mqttConnected);
++    void setStatusDisplayLockStatus(const char* status);
++    void setStatusDisplayOpenerStatus(const char* status);
++    void triggerStatusDisplayDoorbell(bool locked);
+ 
+     void setPinOutput(const uint8_t& pin, const uint8_t& state);
+     void setPins();
+@@ -155,6 +163,7 @@ private:
+         PinRole::GeneralInputPullUp,
+         PinRole::GeneralOutput,
+         PinRole::Ws2812Data,
++        PinRole::Ssd1306I2c,
+         PinRole::Ethernet
+     };
+ 
+@@ -172,4 +181,5 @@ private:
+ 
+     Preferences* _preferences = nullptr;
+     Ws2812StatusLed* _ws2812 = nullptr;
++    Ssd1306StatusDisplay* _statusDisplay = nullptr;
+ };
+diff --git a/src/NukiNetwork.cpp b/src/NukiNetwork.cpp
+index bdcd298..af2d6ae 100644
+--- a/src/NukiNetwork.cpp
++++ b/src/NukiNetwork.cpp
+@@ -687,6 +687,7 @@ void NukiNetwork::updateNetworkStatusLeds()
+ 
+     _gpio->setWs2812TriggerState(Ws2812Trigger::MqttConnected, mqttConnected);
+     _gpio->setWs2812TriggerState(Ws2812Trigger::NetworkConnected, networkConnected);
++    _gpio->setStatusDisplayConnectivity(networkConnected, mqttConnected);
+ 
+     for (uint8_t pin : _pinsMqttConnected)
+     {
+diff --git a/src/NukiNetworkOpener.cpp b/src/NukiNetworkOpener.cpp
+index b3aa49f..4fe3401 100644
+--- a/src/NukiNetworkOpener.cpp
++++ b/src/NukiNetworkOpener.cpp
+@@ -691,6 +691,7 @@ void NukiNetworkOpener::publishAuthorizationInfo(const std::list<NukiOpener::Log
+                     if(_gpio != nullptr)
+                     {
+                         _gpio->triggerWs2812(Ws2812Trigger::DoorbellRing);
++                        _gpio->triggerStatusDisplayDoorbell(true);
+                     }
+                     publishRing(true);
+                 }
+@@ -700,6 +701,7 @@ void NukiNetworkOpener::publishAuthorizationInfo(const std::list<NukiOpener::Log
+                     if(_gpio != nullptr)
+                     {
+                         _gpio->triggerWs2812(Ws2812Trigger::DoorbellRing);
++                        _gpio->triggerStatusDisplayDoorbell(false);
+                     }
+                     publishRing(false);
+                 }
+diff --git a/src/NukiOpenerWrapper.cpp b/src/NukiOpenerWrapper.cpp
+index ebd3060..1671fef 100644
+--- a/src/NukiOpenerWrapper.cpp
++++ b/src/NukiOpenerWrapper.cpp
+@@ -12,6 +12,7 @@
+ #include "esp_sntp.h"
+ #include "util/NukiOpenerHelper.h"
+ #include "util/NukiHelper.h"
++#include <stdio.h>
+ 
+ NukiOpenerWrapper* nukiOpenerInst;
+ Preferences* nukiOpenerPreferences = nullptr;
+@@ -547,6 +548,7 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
+     {
+         Log->println("Nuki opener: Ring detected (CM)");
+         _gpio->triggerWs2812(Ws2812Trigger::DoorbellRing);
++        _gpio->triggerStatusDisplayDoorbell(false);
+         _network->publishRing(false);
+     }
+     else if((!isPinValid() || !_publishAuthData) &&
+@@ -558,6 +560,7 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
+     {
+         Log->println("Nuki opener: Ring detected (RTO)");
+         _gpio->triggerWs2812(Ws2812Trigger::DoorbellRing);
++        _gpio->triggerStatusDisplayDoorbell(false);
+         _network->publishRing(false);
+     }
+     else if((!isPinValid() || !_publishAuthData) &&
+@@ -568,6 +571,7 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
+     {
+         Log->println("Nuki opener: Ring detected");
+         _gpio->triggerWs2812(Ws2812Trigger::DoorbellRing);
++        _gpio->triggerStatusDisplayDoorbell(true);
+         _network->publishRing(true);
+     }
+     else
+@@ -3684,6 +3688,21 @@ void NukiOpenerWrapper::updateGpioOutputs()
+     _gpio->setWs2812TriggerState(Ws2812Trigger::CmActive, cmActive);
+     _gpio->setWs2812TriggerState(Ws2812Trigger::RtoOrCmActive, rtoActive || cmActive);
+ 
++    char openerStateStr[20];
++    if(cmActive)
++    {
++        snprintf(openerStateStr, sizeof(openerStateStr), "CM active");
++    }
++    else if(rtoActive)
++    {
++        snprintf(openerStateStr, sizeof(openerStateStr), "RTO active");
++    }
++    else
++    {
++        lockstateToString(lockState, openerStateStr);
++    }
++    _gpio->setStatusDisplayOpenerStatus(openerStateStr);
++
+     for(const auto& entry : pinConfiguration)
+     {
+         switch(entry.role)
+diff --git a/src/NukiWrapper.cpp b/src/NukiWrapper.cpp
+index 121a0ca..19657fc 100644
+--- a/src/NukiWrapper.cpp
++++ b/src/NukiWrapper.cpp
+@@ -4074,6 +4074,10 @@ void NukiWrapper::updateGpioOutputs()
+     _gpio->setWs2812TriggerState(Ws2812Trigger::LockUnlocked, !locked);
+     _gpio->setWs2812TriggerState(Ws2812Trigger::LockMotorBlocked, motorBlocked);
+ 
++    char lockStateStr[20];
++    lockstateToString(lockState, lockStateStr);
++    _gpio->setStatusDisplayLockStatus(lockStateStr);
++
+     for(const auto& entry : pinConfiguration)
+     {
+         switch(entry.role)
+diff --git a/src/PreferencesKeys.h b/src/PreferencesKeys.h
+index 4db7da9..08e59b1 100644
+--- a/src/PreferencesKeys.h
++++ b/src/PreferencesKeys.h
+@@ -44,6 +44,10 @@
+ #define preference_ws2812_brightness (char*)"ws2812br"
+ #define preference_ws2812_effects (char*)"ws2812fx"
+ #define preference_ws2812_brightnesses (char*)"ws2812brs"
++#define preference_ssd1306_enabled (char*)"ssd1306ena"
++#define preference_ssd1306_sda (char*)"ssd1306sda"
++#define preference_ssd1306_scl (char*)"ssd1306scl"
++#define preference_ssd1306_address (char*)"ssd1306adr"
+ 
+ //TASKS RELATED
+ #define preference_task_size_network (char*)"tsksznetw"
+@@ -269,9 +273,13 @@ inline void initPreferences(Preferences* preferences)
+         preferences->putBool(preference_publish_config, false);
+         preferences->putBool(preference_config_from_mqtt, false);
+         preferences->putBool(preference_force_hosted_update, false);
++        preferences->putBool(preference_ssd1306_enabled, false);
+ 
+         preferences->putInt(preference_ws2812_gpio, -1);
+         preferences->putInt(preference_ws2812_brightness, 32);
++        preferences->putInt(preference_ssd1306_sda, -1);
++        preferences->putInt(preference_ssd1306_scl, -1);
++        preferences->putInt(preference_ssd1306_address, 60);
+         preferences->putInt(preference_mqtt_broker_port, 1883);
+         preferences->putInt(preference_buffer_size, CHAR_BUFFER_SIZE);
+         preferences->putInt(preference_task_size_network, NETWORK_TASK_SIZE);
+@@ -554,7 +562,7 @@ private:
+     {
+         preference_started_before, preference_config_version, preference_device_id_lock, preference_device_id_opener, preference_nuki_id_lock, preference_nuki_id_opener,
+         preference_mqtt_broker, preference_mqtt_broker_port, preference_mqtt_user, preference_mqtt_password, preference_mqtt_log_enabled, preference_check_updates,
+-        preference_ws2812_gpio, preference_ws2812_brightness,
++        preference_ws2812_gpio, preference_ws2812_brightness, preference_ssd1306_enabled, preference_ssd1306_sda, preference_ssd1306_scl, preference_ssd1306_address,
+         preference_webserver_enabled, preference_lock_enabled, preference_lock_pin_status, preference_mqtt_lock_path, preference_opener_enabled, preference_opener_pin_status,
+         preference_opener_continuous_mode, preference_lock_max_keypad_code_count, preference_opener_max_keypad_code_count, preference_update_time, preference_time_server,
+         preference_lock_max_timecontrol_entry_count, preference_opener_max_timecontrol_entry_count, preference_enable_bootloop_reset,
+@@ -601,7 +609,7 @@ private:
+         preference_debug_connect, preference_debug_communication, preference_debug_readable_data, preference_debug_hex_data, preference_debug_command,
+         preference_lock_force_id, preference_lock_force_doorsensor, preference_lock_force_keypad, preference_opener_force_id, preference_opener_force_keypad, preference_mqtt_ssl_enabled,
+         preference_hybrid_reboot_on_disconnect, preference_lock_gemini_enabled, preference_enable_debug_mode, preference_cred_duo_enabled, preference_cred_duo_approval,
+-        preference_publish_config, preference_config_from_mqtt, preference_force_hosted_update
++        preference_publish_config, preference_config_from_mqtt, preference_force_hosted_update, preference_ssd1306_enabled
+     };
+     std::vector<char*> _bytePrefs =
+     {
+@@ -616,7 +624,7 @@ private:
+         preference_rssi_publish_interval, preference_network_timeout, preference_restart_ble_beacon_lost, preference_query_interval_lockstate,
+         preference_query_interval_configuration, preference_query_interval_battery, preference_query_interval_keypad, preference_command_nr_of_retries,
+         preference_task_size_network, preference_task_size_nuki, preference_authlog_max_entries, preference_keypad_max_entries, preference_timecontrol_max_entries,
+-        preference_ws2812_gpio, preference_ws2812_brightness,
++        preference_ws2812_gpio, preference_ws2812_brightness, preference_ssd1306_sda, preference_ssd1306_scl, preference_ssd1306_address,
+         preference_ble_tx_power, preference_network_custom_mdc, preference_network_custom_clk, preference_network_custom_phy, preference_network_custom_addr,
+         preference_network_custom_irq, preference_network_custom_rst, preference_network_custom_cs, preference_network_custom_sck, preference_network_custom_miso,
+         preference_network_custom_mosi, preference_network_custom_pwr, preference_network_custom_mdio, preference_http_auth_type,
+diff --git a/src/Ssd1306StatusDisplay.cpp b/src/Ssd1306StatusDisplay.cpp
+new file mode 100644
+index 0000000..b7ef8af
+--- /dev/null
++++ b/src/Ssd1306StatusDisplay.cpp
+@@ -0,0 +1,552 @@
++#include "Ssd1306StatusDisplay.h"
++
++#include "EspMillis.h"
++#include "Logger.h"
++#include "PreferencesKeys.h"
++#include "driver/gpio.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/semphr.h"
++#include <Wire.h>
++#include <ctype.h>
++#include <stdio.h>
++#include <string.h>
++
++namespace
++{
++constexpr int DEFAULT_ADDRESS = 0x3c;
++constexpr int64_t MIN_REFRESH_INTERVAL = 200;
++constexpr int64_t IDLE_REFRESH_INTERVAL = 1000;
++constexpr int64_t DOORBELL_MESSAGE_MS = 10000;
++constexpr uint8_t DISPLAY_WIDTH = 128;
++constexpr uint8_t DISPLAY_PAGES = 4;
++constexpr uint16_t DISPLAY_BUFFER_SIZE = DISPLAY_WIDTH * DISPLAY_PAGES;
++
++const char GLYPHS[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:-./!?_";
++
++const uint8_t GLYPH_DATA[][5] =
++{
++    {0x00, 0x00, 0x00, 0x00, 0x00}, // space
++    {0x7e, 0x11, 0x11, 0x11, 0x7e}, // A
++    {0x7f, 0x49, 0x49, 0x49, 0x36}, // B
++    {0x3e, 0x41, 0x41, 0x41, 0x22}, // C
++    {0x7f, 0x41, 0x41, 0x22, 0x1c}, // D
++    {0x7f, 0x49, 0x49, 0x49, 0x41}, // E
++    {0x7f, 0x09, 0x09, 0x09, 0x01}, // F
++    {0x3e, 0x41, 0x49, 0x49, 0x7a}, // G
++    {0x7f, 0x08, 0x08, 0x08, 0x7f}, // H
++    {0x00, 0x41, 0x7f, 0x41, 0x00}, // I
++    {0x20, 0x40, 0x41, 0x3f, 0x01}, // J
++    {0x7f, 0x08, 0x14, 0x22, 0x41}, // K
++    {0x7f, 0x40, 0x40, 0x40, 0x40}, // L
++    {0x7f, 0x02, 0x0c, 0x02, 0x7f}, // M
++    {0x7f, 0x04, 0x08, 0x10, 0x7f}, // N
++    {0x3e, 0x41, 0x41, 0x41, 0x3e}, // O
++    {0x7f, 0x09, 0x09, 0x09, 0x06}, // P
++    {0x3e, 0x41, 0x51, 0x21, 0x5e}, // Q
++    {0x7f, 0x09, 0x19, 0x29, 0x46}, // R
++    {0x46, 0x49, 0x49, 0x49, 0x31}, // S
++    {0x01, 0x01, 0x7f, 0x01, 0x01}, // T
++    {0x3f, 0x40, 0x40, 0x40, 0x3f}, // U
++    {0x1f, 0x20, 0x40, 0x20, 0x1f}, // V
++    {0x3f, 0x40, 0x38, 0x40, 0x3f}, // W
++    {0x63, 0x14, 0x08, 0x14, 0x63}, // X
++    {0x07, 0x08, 0x70, 0x08, 0x07}, // Y
++    {0x61, 0x51, 0x49, 0x45, 0x43}, // Z
++    {0x3e, 0x45, 0x49, 0x51, 0x3e}, // 0
++    {0x00, 0x21, 0x7f, 0x01, 0x00}, // 1
++    {0x21, 0x43, 0x45, 0x49, 0x31}, // 2
++    {0x42, 0x41, 0x51, 0x69, 0x46}, // 3
++    {0x0c, 0x14, 0x24, 0x7f, 0x04}, // 4
++    {0x72, 0x51, 0x51, 0x51, 0x4e}, // 5
++    {0x1e, 0x29, 0x49, 0x49, 0x06}, // 6
++    {0x40, 0x47, 0x48, 0x50, 0x60}, // 7
++    {0x36, 0x49, 0x49, 0x49, 0x36}, // 8
++    {0x30, 0x49, 0x49, 0x4a, 0x3c}, // 9
++    {0x00, 0x36, 0x36, 0x00, 0x00}, // :
++    {0x08, 0x08, 0x08, 0x08, 0x08}, // -
++    {0x00, 0x60, 0x60, 0x00, 0x00}, // .
++    {0x20, 0x10, 0x08, 0x04, 0x02}, // /
++    {0x00, 0x00, 0x5f, 0x00, 0x00}, // !
++    {0x02, 0x01, 0x51, 0x09, 0x06}, // ?
++    {0x40, 0x40, 0x40, 0x40, 0x40}  // _
++};
++
++class DisplayMutexGuard
++{
++public:
++    explicit DisplayMutexGuard(void* mutex)
++        : _mutex(static_cast<SemaphoreHandle_t>(mutex))
++    {
++        _locked = _mutex == nullptr || xSemaphoreTakeRecursive(_mutex, portMAX_DELAY) == pdTRUE;
++    }
++
++    ~DisplayMutexGuard()
++    {
++        if(_mutex != nullptr && _locked)
++        {
++            xSemaphoreGiveRecursive(_mutex);
++        }
++    }
++
++    bool locked() const
++    {
++        return _locked;
++    }
++
++private:
++    SemaphoreHandle_t _mutex = nullptr;
++    bool _locked = false;
++};
++
++bool validGpio(int pin)
++{
++    return pin >= 0 && pin < GPIO_NUM_MAX;
++}
++
++uint8_t glyphColumn(char character, uint8_t column)
++{
++    const char* glyph = strchr(GLYPHS, character);
++    if(glyph == nullptr)
++    {
++        glyph = GLYPHS;
++    }
++
++    return GLYPH_DATA[glyph - GLYPHS][column];
++}
++
++int clampAddress(int address)
++{
++    if(address < 1 || address > 0x7f)
++    {
++        return DEFAULT_ADDRESS;
++    }
++    return address;
++}
++}
++
++Ssd1306StatusDisplay::Ssd1306StatusDisplay(Preferences* preferences)
++    : _preferences(preferences)
++{
++    _updateMutex = xSemaphoreCreateRecursiveMutex();
++    loadSettings();
++}
++
++Ssd1306StatusDisplay::~Ssd1306StatusDisplay()
++{
++    {
++        DisplayMutexGuard guard(_updateMutex);
++        if(guard.locked() && _initialized)
++        {
++            clearDisplay();
++        }
++    }
++    if(_updateMutex != nullptr)
++    {
++        vSemaphoreDelete(static_cast<SemaphoreHandle_t>(_updateMutex));
++        _updateMutex = nullptr;
++    }
++}
++
++void Ssd1306StatusDisplay::begin()
++{
++    DisplayMutexGuard guard(_updateMutex);
++    if(!guard.locked())
++    {
++        return;
++    }
++
++    loadSettings();
++    configureDisplay();
++}
++
++void Ssd1306StatusDisplay::reload()
++{
++    DisplayMutexGuard guard(_updateMutex);
++    if(!guard.locked())
++    {
++        return;
++    }
++
++    loadSettings();
++    _dirty = true;
++    _lastConfigureAttempt = 0;
++    configureDisplay();
++}
++
++void Ssd1306StatusDisplay::loadSettings()
++{
++    _enabled = _preferences->getBool(preference_ssd1306_enabled, false);
++    _sdaPin = _preferences->getInt(preference_ssd1306_sda, -1);
++    _sclPin = _preferences->getInt(preference_ssd1306_scl, -1);
++    _address = clampAddress(_preferences->getInt(preference_ssd1306_address, DEFAULT_ADDRESS));
++}
++
++bool Ssd1306StatusDisplay::configureDisplay()
++{
++    if(!_enabled || !validGpio(_sdaPin) || !validGpio(_sclPin))
++    {
++        if(_initialized)
++        {
++            clearDisplay();
++        }
++        _initialized = false;
++        _activeSdaPin = -1;
++        _activeSclPin = -1;
++        _activeAddress = -1;
++        return false;
++    }
++
++    if(_initialized && _activeSdaPin == _sdaPin && _activeSclPin == _sclPin && _activeAddress == _address)
++    {
++        return true;
++    }
++
++    int64_t now = espMillis();
++    if(_lastConfigureAttempt > 0 && now - _lastConfigureAttempt < 5000)
++    {
++        return false;
++    }
++    _lastConfigureAttempt = now;
++
++    if(!Wire.begin(_sdaPin, _sclPin))
++    {
++        Log->println("SSD1306 I2C begin failed");
++        _initialized = false;
++        return false;
++    }
++    Wire.setClock(400000);
++
++    Wire.beginTransmission(_address);
++    if(Wire.endTransmission() != 0)
++    {
++        Log->print("SSD1306 not found at I2C address 0x");
++        Log->println(_address, HEX);
++        _initialized = false;
++        return false;
++    }
++
++    sendCommand(0xae);
++    sendCommand(0xd5, 0x80);
++    sendCommand(0xa8, 0x1f);
++    sendCommand(0xd3, 0x00);
++    sendCommand(0x40);
++    sendCommand(0x8d, 0x14);
++    sendCommand(0x20, 0x00);
++    sendCommand(0xa1);
++    sendCommand(0xc8);
++    sendCommand(0xda, 0x02);
++    sendCommand(0x81, 0x8f);
++    sendCommand(0xd9, 0xf1);
++    sendCommand(0xdb, 0x40);
++    sendCommand(0xa4);
++    sendCommand(0xa6);
++    sendCommand(0x2e);
++    sendCommand(0xaf);
++
++    _initialized = true;
++    _activeSdaPin = _sdaPin;
++    _activeSclPin = _sclPin;
++    _activeAddress = _address;
++    _lastConfigureAttempt = 0;
++    _lastRefresh = 0;
++    _dirty = true;
++    clearDisplay();
++    return true;
++}
++
++void Ssd1306StatusDisplay::sendCommand(uint8_t command)
++{
++    Wire.beginTransmission(_address);
++    Wire.write(0x00);
++    Wire.write(command);
++    Wire.endTransmission();
++}
++
++void Ssd1306StatusDisplay::sendCommand(uint8_t command, uint8_t value)
++{
++    Wire.beginTransmission(_address);
++    Wire.write(0x00);
++    Wire.write(command);
++    Wire.write(value);
++    Wire.endTransmission();
++}
++
++void Ssd1306StatusDisplay::clearDisplay()
++{
++    clearBuffer();
++    flush();
++}
++
++void Ssd1306StatusDisplay::clearBuffer()
++{
++    memset(_buffer, 0, sizeof(_buffer));
++}
++
++void Ssd1306StatusDisplay::update()
++{
++    DisplayMutexGuard guard(_updateMutex);
++    if(!guard.locked())
++    {
++        return;
++    }
++
++    if(!configureDisplay())
++    {
++        return;
++    }
++
++    int64_t now = espMillis();
++    if(_messageUntil > 0 && now >= _messageUntil)
++    {
++        _messageUntil = 0;
++        _message[0] = '\0';
++        _dirty = true;
++    }
++
++    int64_t refreshInterval = _dirty ? MIN_REFRESH_INTERVAL : IDLE_REFRESH_INTERVAL;
++    if(now - _lastRefresh < refreshInterval)
++    {
++        return;
++    }
++
++    render(now);
++    flush();
++    _lastRefresh = now;
++    _dirty = false;
++}
++
++void Ssd1306StatusDisplay::render(int64_t now)
++{
++    (void)now;
++    clearBuffer();
++
++    char line[22];
++    if(_hasLockStatus)
++    {
++        snprintf(line, sizeof(line), "LOCK:%s", _lockStatus);
++    }
++    else
++    {
++        snprintf(line, sizeof(line), "NUKI HUB");
++    }
++    drawText(0, line);
++
++    if(_hasOpenerStatus)
++    {
++        snprintf(line, sizeof(line), "OPEN:%s", _openerStatus);
++    }
++    else
++    {
++        snprintf(line, sizeof(line), "STATUS DISPLAY");
++    }
++    drawText(1, line);
++
++    snprintf(line, sizeof(line), "NET:%s MQTT:%s", _networkConnected ? "OK" : "--", _mqttConnected ? "OK" : "--");
++    drawText(2, line);
++
++    if(_messageUntil > 0 && _message[0] != '\0')
++    {
++        drawText(3, _message);
++    }
++}
++
++void Ssd1306StatusDisplay::flush()
++{
++    if(!_initialized)
++    {
++        return;
++    }
++
++    Wire.beginTransmission(_address);
++    Wire.write(0x00);
++    Wire.write(0x21);
++    Wire.write(0);
++    Wire.write(DISPLAY_WIDTH - 1);
++    Wire.write(0x22);
++    Wire.write(0);
++    Wire.write(DISPLAY_PAGES - 1);
++    Wire.endTransmission();
++
++    uint16_t offset = 0;
++    while(offset < DISPLAY_BUFFER_SIZE)
++    {
++        uint8_t chunk = DISPLAY_BUFFER_SIZE - offset > 16 ? 16 : DISPLAY_BUFFER_SIZE - offset;
++        Wire.beginTransmission(_address);
++        Wire.write(0x40);
++        for(uint8_t i = 0; i < chunk; i++)
++        {
++            Wire.write(_buffer[offset + i]);
++        }
++        Wire.endTransmission();
++        offset += chunk;
++    }
++}
++
++void Ssd1306StatusDisplay::drawText(uint8_t line, const char* text)
++{
++    if(line >= DISPLAY_PAGES || text == nullptr)
++    {
++        return;
++    }
++
++    uint8_t x = 0;
++    for(size_t i = 0; text[i] != '\0' && x + 5 < DISPLAY_WIDTH; i++)
++    {
++        drawChar(x, line, text[i]);
++        x += 6;
++    }
++}
++
++void Ssd1306StatusDisplay::drawChar(uint8_t x, uint8_t page, char character)
++{
++    if(page >= DISPLAY_PAGES || x >= DISPLAY_WIDTH)
++    {
++        return;
++    }
++
++    char upper = static_cast<char>(toupper(static_cast<unsigned char>(character)));
++    for(uint8_t column = 0; column < 5 && x + column < DISPLAY_WIDTH; column++)
++    {
++        _buffer[page * DISPLAY_WIDTH + x + column] = glyphColumn(upper, column);
++    }
++}
++
++void Ssd1306StatusDisplay::copyStatus(char* target, size_t targetSize, const char* source)
++{
++    if(target == nullptr || targetSize == 0)
++    {
++        return;
++    }
++
++    if(source == nullptr)
++    {
++        target[0] = '\0';
++        return;
++    }
++
++    size_t out = 0;
++    for(size_t i = 0; source[i] != '\0' && out + 1 < targetSize; i++)
++    {
++        char character = static_cast<char>(toupper(static_cast<unsigned char>(source[i])));
++        if(character == '_' || character == '\t')
++        {
++            character = ' ';
++        }
++        if(strchr(GLYPHS, character) == nullptr)
++        {
++            character = ' ';
++        }
++        target[out++] = character;
++    }
++    target[out] = '\0';
++}
++
++bool Ssd1306StatusDisplay::setText(char* target, size_t targetSize, const char* source)
++{
++    char normalized[22];
++    copyStatus(normalized, sizeof(normalized), source);
++    if(strncmp(target, normalized, targetSize) == 0)
++    {
++        return false;
++    }
++
++    strncpy(target, normalized, targetSize - 1);
++    target[targetSize - 1] = '\0';
++    return true;
++}
++
++void Ssd1306StatusDisplay::test()
++{
++    DisplayMutexGuard guard(_updateMutex);
++    if(!guard.locked())
++    {
++        return;
++    }
++
++    loadSettings();
++    _lastConfigureAttempt = 0;
++    if(!configureDisplay())
++    {
++        return;
++    }
++
++    setText(_message, sizeof(_message), "SSD1306 TEST OK");
++    _messageUntil = espMillis() + 5000;
++    _dirty = true;
++    _lastRefresh = 0;
++    update();
++}
++
++bool Ssd1306StatusDisplay::enabled() const
++{
++    return _enabled && validGpio(_sdaPin) && validGpio(_sclPin);
++}
++
++int Ssd1306StatusDisplay::sdaPin() const
++{
++    return _sdaPin;
++}
++
++int Ssd1306StatusDisplay::sclPin() const
++{
++    return _sclPin;
++}
++
++void Ssd1306StatusDisplay::setConnectivity(bool networkConnected, bool mqttConnected)
++{
++    DisplayMutexGuard guard(_updateMutex);
++    if(!guard.locked())
++    {
++        return;
++    }
++
++    if(_networkConnected != networkConnected || _mqttConnected != mqttConnected)
++    {
++        _networkConnected = networkConnected;
++        _mqttConnected = mqttConnected;
++        _dirty = true;
++    }
++}
++
++void Ssd1306StatusDisplay::setLockStatus(const char* status)
++{
++    DisplayMutexGuard guard(_updateMutex);
++    if(!guard.locked())
++    {
++        return;
++    }
++
++    _hasLockStatus = true;
++    if(setText(_lockStatus, sizeof(_lockStatus), status))
++    {
++        _dirty = true;
++    }
++}
++
++void Ssd1306StatusDisplay::setOpenerStatus(const char* status)
++{
++    DisplayMutexGuard guard(_updateMutex);
++    if(!guard.locked())
++    {
++        return;
++    }
++
++    _hasOpenerStatus = true;
++    if(setText(_openerStatus, sizeof(_openerStatus), status))
++    {
++        _dirty = true;
++    }
++}
++
++void Ssd1306StatusDisplay::triggerDoorbell(bool locked)
++{
++    DisplayMutexGuard guard(_updateMutex);
++    if(!guard.locked())
++    {
++        return;
++    }
++
++    setText(_message, sizeof(_message), locked ? "DOORBELL LOCKED" : "DOORBELL OPEN");
++    _messageUntil = espMillis() + DOORBELL_MESSAGE_MS;
++    _dirty = true;
++}
+diff --git a/src/Ssd1306StatusDisplay.h b/src/Ssd1306StatusDisplay.h
+new file mode 100644
+index 0000000..784dea3
+--- /dev/null
++++ b/src/Ssd1306StatusDisplay.h
+@@ -0,0 +1,65 @@
++#pragma once
++
++#include <Arduino.h>
++#include <Preferences.h>
++#include <cstdint>
++
++class Ssd1306StatusDisplay
++{
++public:
++    explicit Ssd1306StatusDisplay(Preferences* preferences);
++    ~Ssd1306StatusDisplay();
++
++    void begin();
++    void reload();
++    void update();
++    void test();
++
++    bool enabled() const;
++    int sdaPin() const;
++    int sclPin() const;
++
++    void setConnectivity(bool networkConnected, bool mqttConnected);
++    void setLockStatus(const char* status);
++    void setOpenerStatus(const char* status);
++    void triggerDoorbell(bool locked);
++
++private:
++    void loadSettings();
++    bool configureDisplay();
++    void clearDisplay();
++    void render(int64_t now);
++    void flush();
++    void clearBuffer();
++    void drawText(uint8_t line, const char* text);
++    void drawChar(uint8_t x, uint8_t page, char character);
++    void copyStatus(char* target, size_t targetSize, const char* source);
++    bool setText(char* target, size_t targetSize, const char* source);
++    void sendCommand(uint8_t command);
++    void sendCommand(uint8_t command, uint8_t value);
++
++    Preferences* _preferences = nullptr;
++    void* _updateMutex = nullptr;
++
++    bool _enabled = false;
++    bool _initialized = false;
++    bool _dirty = true;
++    bool _networkConnected = false;
++    bool _mqttConnected = false;
++    bool _hasLockStatus = false;
++    bool _hasOpenerStatus = false;
++    int _sdaPin = -1;
++    int _sclPin = -1;
++    int _address = 0x3c;
++    int _activeSdaPin = -1;
++    int _activeSclPin = -1;
++    int _activeAddress = -1;
++    int64_t _lastConfigureAttempt = 0;
++    int64_t _lastRefresh = 0;
++    int64_t _messageUntil = 0;
++
++    char _lockStatus[18] = "UNKNOWN";
++    char _openerStatus[18] = "";
++    char _message[22] = "";
++    uint8_t _buffer[512] = {};
++};
+diff --git a/src/WebCfgServer.cpp b/src/WebCfgServer.cpp
+index fb12642..6edadcc 100644
+--- a/src/WebCfgServer.cpp
++++ b/src/WebCfgServer.cpp
+@@ -5132,7 +5132,12 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
+     std::vector<PinEntry> pinConfiguration;
+     int ws2812Pin = -1;
+     int ws2812Brightness = _preferences->getInt(preference_ws2812_brightness, 32);
++    bool ssd1306Enabled = _preferences->getBool(preference_ssd1306_enabled, false);
++    int ssd1306Sda = _preferences->getInt(preference_ssd1306_sda, -1);
++    int ssd1306Scl = _preferences->getInt(preference_ssd1306_scl, -1);
++    int ssd1306Address = _preferences->getInt(preference_ssd1306_address, 60);
+     bool testWs2812 = false;
++    bool testSsd1306 = false;
+     Ws2812Effect ws2812Effects[WS2812_TRIGGER_COUNT];
+     uint8_t ws2812Brightnesses[WS2812_TRIGGER_COUNT];
+     Ws2812StatusLed::loadEffects(_preferences, ws2812Effects);
+@@ -5191,6 +5196,30 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
+         {
+             testWs2812 = true;
+         }
++        else if(p->name() == "SSDENA")
++        {
++            ssd1306Enabled = p->value() == "1";
++        }
++        else if(p->name() == "SSDSDA")
++        {
++            ssd1306Sda = p->value().toInt();
++        }
++        else if(p->name() == "SSDSCL")
++        {
++            ssd1306Scl = p->value().toInt();
++        }
++        else if(p->name() == "SSDADDR")
++        {
++            ssd1306Address = p->value().toInt();
++            if(ssd1306Address < 1 || ssd1306Address > 127)
++            {
++                ssd1306Address = 60;
++            }
++        }
++        else if(p->name() == "SSDTEST")
++        {
++            testSsd1306 = true;
++        }
+         else
+         {
+             PinRole role = (PinRole)p->value().toInt();
+@@ -5202,7 +5231,7 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
+                 entry.role = role;
+                 pinConfiguration.push_back(entry);
+             }
+-            else if(role != PinRole::Disabled)
++            else if(role != PinRole::Disabled && role != PinRole::Ssd1306I2c)
+             {
+                 PinEntry entry;
+                 entry.pin = p->name().toInt();
+@@ -5214,6 +5243,10 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
+ 
+     _preferences->putInt(preference_ws2812_gpio, ws2812Pin);
+     _preferences->putInt(preference_ws2812_brightness, ws2812Brightness);
++    _preferences->putBool(preference_ssd1306_enabled, ssd1306Enabled);
++    _preferences->putInt(preference_ssd1306_sda, ssd1306Sda);
++    _preferences->putInt(preference_ssd1306_scl, ssd1306Scl);
++    _preferences->putInt(preference_ssd1306_address, ssd1306Address);
+     Ws2812StatusLed::saveEffects(_preferences, ws2812Effects);
+     Ws2812StatusLed::saveBrightnesses(_preferences, ws2812Brightnesses);
+     _gpio->savePinConfiguration(pinConfiguration);
+@@ -5221,6 +5254,10 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
+     {
+         _gpio->testWs2812();
+     }
++    if(testSsd1306)
++    {
++        _gpio->testStatusDisplay();
++    }
+ }
+ 
+ esp_err_t WebCfgServer::buildImportExportHtml(PsychicRequest *request, PsychicResponse* resp)
+@@ -6290,7 +6327,12 @@ esp_err_t WebCfgServer::buildGpioConfigHtml(PsychicRequest *request, PsychicResp
+         printDropDown(&response, pinStr.c_str(), pinDesc.c_str(), "", options, "gpioselect");
+         if(std::find(disabledPins.begin(), disabledPins.end(), pin) != disabledPins.end())
+         {
+-            gpiopreselects.concat("gpio[" + pinStr + "] = '21';");
++            String preselection = getPreselectionForGpio(pin);
++            if(preselection == String((int8_t)PinRole::Disabled))
++            {
++                preselection = String((int8_t)PinRole::Ethernet);
++            }
++            gpiopreselects.concat("gpio[" + pinStr + "] = '" + preselection + "';");
+         }
+         else
+         {
+@@ -6335,8 +6377,17 @@ esp_err_t WebCfgServer::buildGpioConfigHtml(PsychicRequest *request, PsychicResp
+     }
+     response.print("</table>");
+ 
++    response.print("<h3>SSD1306 Status Display (128x32)</h3>");
++    response.print("<table>");
++    printCheckBox(&response, "SSDENA", "Enable SSD1306 status display", _preferences->getBool(preference_ssd1306_enabled, false), "");
++    printInputField(&response, "SSDSDA", "I2C SDA GPIO", _preferences->getInt(preference_ssd1306_sda, -1), 3, "");
++    printInputField(&response, "SSDSCL", "I2C SCL GPIO", _preferences->getInt(preference_ssd1306_scl, -1), 3, "");
++    printInputField(&response, "SSDADDR", "I2C address (decimal, 60 = 0x3C)", _preferences->getInt(preference_ssd1306_address, 60), 3, "");
++    response.print("</table>");
++
+     response.print("<br><input type=\"submit\" name=\"submit\" value=\"Save\">");
+     response.print(" <input type=\"submit\" name=\"WSTEST\" value=\"Save and test WS2812/NeoPixel\">");
++    response.print(" <input type=\"submit\" name=\"SSDTEST\" value=\"Save and test SSD1306\">");
+     response.print("</form>");
+ 
+     options = getGpioOptions();
+@@ -6352,7 +6403,11 @@ esp_err_t WebCfgServer::buildGpioConfigHtml(PsychicRequest *request, PsychicResp
+         response.print("</option>");
+     }
+ 
+-    response.print("'; var gpioselects = document.getElementsByClassName('gpioselect'); for (let i = 0; i < gpioselects.length; i++) { gpioselects[i].options.length = 0; gpioselects[i].innerHTML = gpiooptions; gpioselects[i].value = gpio[gpioselects[i].name]; if(gpioselects[i].value == 21) { gpioselects[i].disabled = true; } }</script>");
++    response.print("'; var gpioselects = document.getElementsByClassName('gpioselect'); var disabledRoles=['");
++    response.print((int)PinRole::Ethernet);
++    response.print("','");
++    response.print((int)PinRole::Ssd1306I2c);
++    response.print("']; for (let i = 0; i < gpioselects.length; i++) { gpioselects[i].options.length = 0; gpioselects[i].innerHTML = gpiooptions; gpioselects[i].value = gpio[gpioselects[i].name]; if(disabledRoles.indexOf(gpioselects[i].value) >= 0) { gpioselects[i].disabled = true; } }</script>");
+     response.print("</body></html>");
+     return response.endSend();
+ }
+@@ -7542,6 +7597,13 @@ const String WebCfgServer::getPreselectionForGpio(const uint8_t &pin) const
+         return String((int8_t)PinRole::Ws2812Data);
+     }
+ 
++    if(_preferences->getBool(preference_ssd1306_enabled, false) &&
++            (pin == _preferences->getInt(preference_ssd1306_sda, -1) ||
++             pin == _preferences->getInt(preference_ssd1306_scl, -1)))
++    {
++        return String((int8_t)PinRole::Ssd1306I2c);
++    }
++
+     const std::vector<PinEntry>& pinConfiguration = _gpio->pinConfiguration();
+ 
+     for(const auto& entry : pinConfiguration)

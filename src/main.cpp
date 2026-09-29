@@ -715,7 +715,7 @@ void startNuki(bool lock)
     }
     else
     {
-        networkOpener = new NukiNetworkOpener(network, preferences, CharBuffer::get(), buffer_size);
+        networkOpener = new NukiNetworkOpener(network, preferences, gpio, CharBuffer::get(), buffer_size);
 
         if(!disableNetwork)
         {
@@ -926,6 +926,12 @@ void networkTask(void *pvParameters)
         }
 #endif
         network->update();
+#ifndef NUKI_HUB_UPDATER
+        if(gpio != nullptr)
+        {
+            gpio->update();
+        }
+#endif
         if (esp_task_wdt_status(NULL) == ESP_OK)
         {
             esp_task_wdt_reset();
@@ -1136,6 +1142,11 @@ void nukiTask(void *pvParameters)
     bool whiteListed = false;
     while(true)
     {
+        if(disableNetwork && gpio != nullptr)
+        {
+            gpio->update();
+        }
+
         if((disableNetwork || wifiConnected) && bleDone)
         {
             if(bleScannerStarted)

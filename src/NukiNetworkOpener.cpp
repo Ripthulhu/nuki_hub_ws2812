@@ -9,9 +9,10 @@
 #include "util/NukiHelper.h"
 #include "util/NukiOpenerHelper.h"
 
-NukiNetworkOpener::NukiNetworkOpener(NukiNetwork* network, Preferences* preferences, char* buffer, size_t bufferSize)
+NukiNetworkOpener::NukiNetworkOpener(NukiNetwork* network, Preferences* preferences, Gpio* gpio, char* buffer, size_t bufferSize)
     : _preferences(preferences),
       _network(network),
+      _gpio(gpio),
       _buffer(buffer),
       _bufferSize(bufferSize)
 {
@@ -687,11 +688,21 @@ void NukiNetworkOpener::publishAuthorizationInfo(const std::list<NukiOpener::Log
                 if((log.data[0] & 3) == 0)
                 {
                     Log->println("Nuki opener: Ring detected (Locked)");
+                    if(_gpio != nullptr)
+                    {
+                        _gpio->triggerWs2812(Ws2812Trigger::DoorbellRing);
+                        _gpio->triggerStatusDisplayDoorbell(true);
+                    }
                     publishRing(true);
                 }
                 else
                 {
                     Log->println("Nuki opener: Ring detected (Open)");
+                    if(_gpio != nullptr)
+                    {
+                        _gpio->triggerWs2812(Ws2812Trigger::DoorbellRing);
+                        _gpio->triggerStatusDisplayDoorbell(false);
+                    }
                     publishRing(false);
                 }
             }

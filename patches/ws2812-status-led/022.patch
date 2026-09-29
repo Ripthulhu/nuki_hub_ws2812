@@ -1,0 +1,707 @@
+diff --git "a/src/Ssd1306StatusDisplay.cpp" "b/src/Ssd1306StatusDisplay.cpp"
+index 6d18b64..9ee6a72 100644
+--- "a/src/Ssd1306StatusDisplay.cpp"
++++ "b/src/Ssd1306StatusDisplay.cpp"
+@@ -504,6 +504,65 @@ bool statusLooksAlert(const char* status)
+ {
+     return labelEquals(status, "BLOCKED") || labelEquals(status, "UNKNOWN");
+ }
++
++void waveProfileForScene(StatusScene scene, int& amplitude, int& strength, int& twist, int& speed)
++{
++    amplitude = 4;
++    strength = 34;
++    twist = 2;
++    speed = 1;
++
++    switch(scene)
++    {
++        case StatusScene::Unlocked:
++        case StatusScene::Open:
++            amplitude = 6;
++            strength = 46;
++            twist = 3;
++            return;
++
++        case StatusScene::Locking:
++        case StatusScene::Unlocking:
++            amplitude = 10;
++            strength = 78;
++            twist = 5;
++            speed = 2;
++            return;
++
++        case StatusScene::Unlatch:
++        case StatusScene::Opening:
++            amplitude = 12;
++            strength = 92;
++            twist = 7;
++            speed = 3;
++            return;
++
++        case StatusScene::RtoActive:
++        case StatusScene::CmActive:
++            amplitude = 9;
++            strength = 76;
++            twist = 5;
++            speed = 2;
++            return;
++
++        case StatusScene::Blocked:
++        case StatusScene::Unknown:
++            amplitude = 11;
++            strength = 88;
++            twist = 8;
++            speed = 3;
++            return;
++
++        case StatusScene::Generic:
++            amplitude = 5;
++            strength = 40;
++            twist = 3;
++            return;
++
++        default:
++            return;
++    }
++}
+ }
+ 
+ Ssd1306StatusDisplay::Ssd1306StatusDisplay(Preferences* preferences)
+@@ -783,30 +842,30 @@ void Ssd1306StatusDisplay::renderSlot(const DisplaySlot& slot, int64_t now)
+     char status[12];
+     if(slot.index == 0)
+     {
+-        compactStatusLabel(_hasLockStatus ? _lockStatus : nullptr, "UNKNOWN", status, sizeof(status));
+-        if(animationActive(_lockAnimationStarted, now))
++        compactStatusLabel(_hasOpenerStatus ? _openerStatus : nullptr, "UNKNOWN", status, sizeof(status));
++        if(animationActive(_openerAnimationStarted, now))
+         {
+             char previousStatus[12];
+-            compactStatusLabel(_lockPreviousStatus, "UNKNOWN", previousStatus, sizeof(previousStatus));
+-            drawStatusChangeAnimation(slot, "NUKI LOCK", previousStatus, status, now);
++            compactStatusLabel(_openerPreviousStatus, "UNKNOWN", previousStatus, sizeof(previousStatus));
++            drawStatusChangeAnimation(slot, "NUKI OPENER", previousStatus, status, now);
+         }
+         else
+         {
+-            renderStatusView(slot, "NUKI LOCK", status, now);
++            renderStatusView(slot, "NUKI OPENER", status, now);
+         }
+         return;
+     }
+ 
+-    compactStatusLabel(_hasOpenerStatus ? _openerStatus : nullptr, "UNKNOWN", status, sizeof(status));
+-    if(animationActive(_openerAnimationStarted, now))
++    compactStatusLabel(_hasLockStatus ? _lockStatus : nullptr, "UNKNOWN", status, sizeof(status));
++    if(animationActive(_lockAnimationStarted, now))
+     {
+         char previousStatus[12];
+-        compactStatusLabel(_openerPreviousStatus, "UNKNOWN", previousStatus, sizeof(previousStatus));
+-        drawStatusChangeAnimation(slot, "NUKI OPENER", previousStatus, status, now);
++        compactStatusLabel(_lockPreviousStatus, "UNKNOWN", previousStatus, sizeof(previousStatus));
++        drawStatusChangeAnimation(slot, "NUKI LOCK", previousStatus, status, now);
+     }
+     else
+     {
+-        renderStatusView(slot, "NUKI OPENER", status, now);
++        renderStatusView(slot, "NUKI LOCK", status, now);
+     }
+ }
+ 
+@@ -850,68 +909,20 @@ void Ssd1306StatusDisplay::drawStackedStatusView(const DisplaySlot& slot, int64_
+     StatusScene lockScene = statusSceneFor(lockStatus);
+     StatusScene openerScene = statusSceneFor(openerStatus);
+     uint16_t frame = static_cast<uint16_t>(now / DISPLAY_FRAME_INTERVAL);
+-    bool focusLock = ((now / 9000) & 1) == 0;
+-    int focusPosition = static_cast<int>(now % 9000);
+-    bool focusHandoff = focusPosition < 700 || focusPosition > 8300;
+-    int quietPulse = positiveAbs(sineWave(frame, 256, 16));
+-    int sceneStrength = 50 + quietPulse;
+-
+-    drawAeroEnvironment(frame, sceneStrength);
+-
+-    if(focusHandoff)
+-    {
+-        drawStatusCore3d(slot, frame, 58 + quietPulse);
+-    }
+-    else if(focusLock)
+-    {
+-        if(lockScene == StatusScene::Locked || lockScene == StatusScene::Unlocked
+-            || lockScene == StatusScene::Locking || lockScene == StatusScene::Unlocking)
+-        {
+-            int movement = 50 + sineWave(frame, 224, 46);
+-            int openProgress = lockScene == StatusScene::Unlocked ? 100 : 0;
+-            if(lockScene == StatusScene::Unlocking)
+-            {
+-                openProgress = movement;
+-            }
+-            else if(lockScene == StatusScene::Locking)
+-            {
+-                openProgress = 100 - movement;
+-            }
+-            drawLockMechanism3d(slot, frame, openProgress, sceneStrength);
+-        }
+-        else
+-        {
+-            drawStatusCore3d(slot, frame, statusLooksAlert(lockStatus) ? 85 : sceneStrength);
+-        }
+-    }
+-    else
+-    {
+-        if(openerScene == StatusScene::Unlatch || openerScene == StatusScene::Opening || openerScene == StatusScene::Open)
+-        {
+-            int movement = 52 + sineWave(frame, 192, 46);
+-            int openProgress = openerScene == StatusScene::Open ? 100 : movement;
+-            if(openerScene == StatusScene::Unlatch)
+-            {
+-                openProgress = 76 + positiveAbs(sineWave(frame, 160, 22));
+-            }
+-            drawDoorway3d(slot, frame, openProgress, sceneStrength + 8);
+-        }
+-        else if(openerScene == StatusScene::RtoActive || openerScene == StatusScene::CmActive)
+-        {
+-            int scale = 82 + positiveAbs(sineWave(frame * 2, 144, 18));
+-            drawRing3d(slot, frame, scale, sceneStrength + 15);
+-        }
+-        else if(openerScene == StatusScene::Locked || openerScene == StatusScene::Unlocked
+-            || openerScene == StatusScene::Locking || openerScene == StatusScene::Unlocking)
+-        {
+-            int openProgress = openerScene == StatusScene::Unlocked || openerScene == StatusScene::Unlocking ? 100 : 0;
+-            drawLockMechanism3d(slot, frame, openProgress, sceneStrength);
+-        }
+-        else
+-        {
+-            drawStatusCore3d(slot, frame, statusLooksAlert(openerStatus) ? 85 : sceneStrength);
+-        }
+-    }
++    bool focusOpener = ((now / 8000) & 1) == 0;
++    StatusScene focusScene = focusOpener ? openerScene : lockScene;
++    int amplitude;
++    int sceneStrength;
++    int twist;
++    int speed;
++    waveProfileForScene(focusScene, amplitude, sceneStrength, twist, speed);
++    int handoffPosition = static_cast<int>(now % 8000);
++    int handoffEnergy = handoffPosition < 900
++        ? 900 - handoffPosition
++        : (handoffPosition > 7100 ? handoffPosition - 7100 : 0);
++    amplitude += handoffEnergy / 300;
++    sceneStrength = clampValue(sceneStrength + handoffEnergy / 45, 0, 100);
++    drawWaveField3d(slot, static_cast<uint16_t>(frame * speed), amplitude, sceneStrength, twist);
+ 
+     int idlePosition = static_cast<int>(now % 16000);
+     int statusReveal = 0;
+@@ -936,11 +947,11 @@ void Ssd1306StatusDisplay::drawStackedStatusView(const DisplaySlot& slot, int64_
+         + triangleWave(frame, 360, lockRoom) + burnInOffsetX(now, 0);
+     int openerX = (DISPLAY_WIDTH - openerWidth) / 2
+         + triangleWave(frame + 137, 420, openerRoom) + burnInOffsetX(now, 1);
+-    int lockTargetY = 11 + triangleWave(frame, 320, 1) + burnInOffsetY(now, 0);
+-    int openerTargetY = 40 + triangleWave(frame + 91, 352, 1) + burnInOffsetY(now, 1);
+-    int lockY = -14 + ((lockTargetY + 14) * statusReveal) / 100;
+-    int openerY = STACKED_DISPLAY_HEIGHT
+-        - ((STACKED_DISPLAY_HEIGHT - openerTargetY) * statusReveal) / 100;
++    int openerTargetY = 11 + triangleWave(frame, 320, 1) + burnInOffsetY(now, 0);
++    int lockTargetY = 40 + triangleWave(frame + 91, 352, 1) + burnInOffsetY(now, 1);
++    int openerY = -14 + ((openerTargetY + 14) * statusReveal) / 100;
++    int lockY = STACKED_DISPLAY_HEIGHT
++        - ((STACKED_DISPLAY_HEIGHT - lockTargetY) * statusReveal) / 100;
+     if(lockWidth < DISPLAY_WIDTH)
+     {
+         lockX = clampValue(lockX, 0, DISPLAY_WIDTH - lockWidth);
+@@ -956,14 +967,14 @@ void Ssd1306StatusDisplay::drawStackedStatusView(const DisplaySlot& slot, int64_
+         int lockRight = clampValue(lockX + lockWidth + 5, DISPLAY_WIDTH / 2 + 7, DISPLAY_WIDTH - 5);
+         int openerLeft = clampValue(openerX - 5, 4, DISPLAY_WIDTH / 2 - 7);
+         int openerRight = clampValue(openerX + openerWidth + 5, DISPLAY_WIDTH / 2 + 7, DISPLAY_WIDTH - 5);
+-        drawLine(4, 8, lockLeft, 8);
+-        drawLine(lockRight, 8, DISPLAY_WIDTH - 5, 8);
+-        drawLine(4, 27, lockLeft, 27);
+-        drawLine(lockRight, 27, DISPLAY_WIDTH - 5, 27);
+-        drawLine(4, 36, openerLeft, 36);
+-        drawLine(openerRight, 36, DISPLAY_WIDTH - 5, 36);
+-        drawLine(4, 55, openerLeft, 55);
+-        drawLine(openerRight, 55, DISPLAY_WIDTH - 5, 55);
++        drawLine(4, 8, openerLeft, 8);
++        drawLine(openerRight, 8, DISPLAY_WIDTH - 5, 8);
++        drawLine(4, 27, openerLeft, 27);
++        drawLine(openerRight, 27, DISPLAY_WIDTH - 5, 27);
++        drawLine(4, 36, lockLeft, 36);
++        drawLine(lockRight, 36, DISPLAY_WIDTH - 5, 36);
++        drawLine(4, 55, lockLeft, 55);
++        drawLine(lockRight, 55, DISPLAY_WIDTH - 5, 55);
+     }
+ 
+     fillRect(0, 0, DISPLAY_WIDTH - 1, 7, false);
+@@ -988,13 +999,13 @@ void Ssd1306StatusDisplay::drawStackedStatusView(const DisplaySlot& slot, int64_
+         char compactOpener[22];
+         snprintf(compactLock, sizeof(compactLock), "LOCK: %s", lockStatus);
+         snprintf(compactOpener, sizeof(compactOpener), "OPEN: %s", openerStatus);
+-        drawVirtualTextCentered(0, compactLock, sineWave(frame, 384, 1));
+-        drawVirtualTextCentered(57, compactOpener, sineWave(frame + 113, 448, 1));
++        drawVirtualTextCentered(0, compactOpener, sineWave(frame, 384, 1));
++        drawVirtualTextCentered(57, compactLock, sineWave(frame + 113, 448, 1));
+     }
+     else
+     {
+-        drawVirtualTextCentered(0, "NUKI LOCK", sineWave(frame, 384, 1));
+-        drawVirtualTextCentered(57, "NUKI OPENER", sineWave(frame + 113, 448, 1));
++        drawVirtualTextCentered(0, "NUKI OPENER", sineWave(frame, 384, 1));
++        drawVirtualTextCentered(57, "NUKI LOCK", sineWave(frame + 113, 448, 1));
+     }
+ 
+     bool connectivityBlink = ((now / 1000) & 1) == 0;
+@@ -1023,9 +1034,23 @@ void Ssd1306StatusDisplay::renderStatusView(const DisplaySlot& slot, const char*
+         statusX = clampValue(statusX, 0, DISPLAY_WIDTH - statusWidth);
+     }
+ 
+-    drawStatusBackdrop(slot, status, now);
+-    fillRect(0, 10, DISPLAY_WIDTH - 1, 27, false);
+-    drawStatusAccent(slot, status, statusX, statusY, statusWidth, now);
++    StatusScene scene = statusSceneFor(status);
++    int amplitude;
++    int strength;
++    int twist;
++    int speed;
++    waveProfileForScene(scene, amplitude, strength, twist, speed);
++    drawWaveField3d(slot, static_cast<uint16_t>(frame * speed), amplitude, strength,
++        slot.index == 0 ? twist : -twist);
++
++    int leftEdge = clampValue(statusX - 5, 4, DISPLAY_WIDTH / 2 - 8);
++    int rightEdge = clampValue(statusX + statusWidth + 5, DISPLAY_WIDTH / 2 + 8, DISPLAY_WIDTH - 5);
++    drawLine(4, 9, leftEdge, 9);
++    drawLine(rightEdge, 9, DISPLAY_WIDTH - 5, 9);
++    drawLine(4, 28, leftEdge, 28);
++    drawLine(rightEdge, 28, DISPLAY_WIDTH - 5, 28);
++    fillRect(statusX - 3, statusY - 2, statusX + statusWidth + 3, statusY + 15, false);
++    fillRect(0, 0, DISPLAY_WIDTH - 1, 7, false);
+     drawTextCentered(0, title, static_cast<int8_t>(titleOffset));
+     drawBigTextAt(statusX, statusY, status);
+     clearTextScan(statusX, statusY, statusWidth, 14, frame);
+@@ -1226,6 +1251,105 @@ void Ssd1306StatusDisplay::drawSineRibbon(int centerY, int amplitude, int phase,
+     }
+ }
+ 
++void Ssd1306StatusDisplay::drawWaveField3d(const DisplaySlot& slot, uint16_t phase, int amplitude, int strength, int twist)
++{
++    constexpr uint8_t DEPTH_LAYERS = 7;
++    constexpr uint8_t WAVE_POINTS = 19;
++    ProjectedPoint3d mesh[DEPTH_LAYERS][WAVE_POINTS];
++
++    amplitude = clampValue(amplitude, 2, 18);
++    strength = clampValue(strength, 0, 100);
++    twist = clampValue(twist, -10, 10);
++
++    bool stackedCanvas = _canvasHeight > DISPLAY_HEIGHT;
++    int sceneIndex = stackedCanvas ? 0 : slot.index;
++    int centerY = stackedCanvas ? STACKED_DISPLAY_HEIGHT / 2 : 18;
++    int depthStart = stackedCanvas ? -33 : -22;
++    int depthStep = stackedCanvas ? 11 : 7;
++    int angleX = (stackedCanvas ? 7 : 5) + sineWave(phase, 384, 1);
++    int twistAmount = positiveAbs(twist);
++    int angleY = sineWave(phase + sceneIndex * 37, 448, twistAmount);
++    if(twist < 0)
++    {
++        angleY = -angleY;
++    }
++    int angleZ = sineWave(phase + 71, 512, stackedCanvas ? 1 : 2);
++    int focalLength = stackedCanvas ? 106 : 84;
++    int cameraDistance = stackedCanvas ? 92 : 88;
++
++    for(uint8_t depth = 0; depth < DEPTH_LAYERS; depth++)
++    {
++        int z = depthStart + depth * depthStep;
++        for(uint8_t column = 0; column < WAVE_POINTS; column++)
++        {
++            int x = -63 + column * 7;
++            int primary = sineWave(phase * 2 + column * 5 - depth * 9, 96, amplitude);
++            int crossWave = sineWave(phase + column * 3 + depth * 13, 160, amplitude / 2);
++            int depthRoll = sineWave(phase + depth * 15, 192, 1 + twistAmount / 3);
++            Point3d point =
++            {
++                static_cast<int16_t>(x),
++                static_cast<int16_t>(primary + crossWave + depthRoll),
++                static_cast<int16_t>(z)
++            };
++            mesh[depth][column] = projectPoint3d(point, angleX, angleY, angleZ,
++                DISPLAY_WIDTH / 2, centerY, focalLength, cameraDistance);
++        }
++    }
++
++    for(int depth = DEPTH_LAYERS - 1; depth >= 0; depth--)
++    {
++        for(uint8_t column = 0; column + 1 < WAVE_POINTS; column++)
++        {
++            const ProjectedPoint3d& left = mesh[depth][column];
++            const ProjectedPoint3d& right = mesh[depth][column + 1];
++            if(left.visible && right.visible)
++            {
++                drawLine(left.x, left.y, right.x, right.y);
++                if(strength > 82 && depth < 2)
++                {
++                    drawLine(left.x, left.y + 1, right.x, right.y + 1);
++                }
++            }
++        }
++
++        if(depth + 1 >= DEPTH_LAYERS)
++        {
++            continue;
++        }
++
++        uint8_t connectorStep = strength > 72 ? 2 : (strength > 42 ? 3 : 4);
++        for(uint8_t column = depth & 1; column < WAVE_POINTS; column += connectorStep)
++        {
++            const ProjectedPoint3d& nearPoint = mesh[depth][column];
++            const ProjectedPoint3d& farPoint = mesh[depth + 1][column];
++            if(nearPoint.visible && farPoint.visible)
++            {
++                drawLine(nearPoint.x, nearPoint.y, farPoint.x, farPoint.y);
++            }
++        }
++    }
++
++    if(strength > 86)
++    {
++        uint8_t dither = static_cast<uint8_t>(1 + (strength - 86) / 7);
++        for(uint8_t depth = 0; depth < 2; depth++)
++        {
++            for(uint8_t column = 1; column + 1 < WAVE_POINTS; column += 4)
++            {
++                const ProjectedPoint3d& a = mesh[depth][column];
++                const ProjectedPoint3d& b = mesh[depth][column + 1];
++                const ProjectedPoint3d& c = mesh[depth + 1][column + 1];
++                if(a.visible && b.visible && c.visible)
++                {
++                    fillDitheredTriangle(a.x, a.y, b.x, b.y, c.x, c.y,
++                        dither, static_cast<uint8_t>(phase + column));
++                }
++            }
++        }
++    }
++}
++
+ void Ssd1306StatusDisplay::fillDitheredRect(int x0, int y0, int x1, int y1, uint8_t level, uint8_t phase)
+ {
+     if(level == 0)
+@@ -1843,52 +1967,15 @@ void Ssd1306StatusDisplay::drawTransitionSequence(const DisplaySlot& slot, const
+     drawLine(64 - railHalf, 28, 59, 28);
+     drawLine(69, 28, 64 + railHalf, 28);
+ 
+-    bool doorScene = currentScene == StatusScene::Unlatch
+-        || currentScene == StatusScene::Opening || currentScene == StatusScene::Open;
+-    bool lockScene = currentScene == StatusScene::Locked || currentScene == StatusScene::Locking
+-        || currentScene == StatusScene::Unlocked || currentScene == StatusScene::Unlocking;
+-    bool signalScene = currentScene == StatusScene::RtoActive || currentScene == StatusScene::CmActive;
+-    bool faultScene = currentScene == StatusScene::Blocked || currentScene == StatusScene::Unknown;
+-
+-    if(motifStrength > 0)
+-    {
+-        if(signalScene)
+-        {
+-            int amplitude = 2 + (motifStrength * 4) / 100;
+-            drawSineRibbon(15, amplitude, frame * 2, 64, 1);
+-            drawSineRibbon(20, amplitude, frame * 2 + 32, 64, 1);
+-        }
+-        else if(faultScene)
+-        {
+-            int length = 18 + (motifStrength * 34) / 100;
+-            for(uint8_t line = 0; line < 5; line++)
+-            {
+-                int y = 9 + line * 5;
+-                int offset = sineWave(frame + line * 11, 64, 6);
+-                drawLine(64 - length + offset, y, 57 + offset / 2, y);
+-                drawLine(71 + offset / 2, y, 64 + length + offset, y);
+-            }
+-        }
+-        else if(doorScene)
+-        {
+-            int openProgress = easeInOutPercent(segmentProgress(progress, 18, 78));
+-            drawDoorway3d(slot, frame, openProgress, motifStrength);
+-        }
+-        else if(lockScene)
+-        {
+-            bool unlocking = currentScene == StatusScene::Unlocked || currentScene == StatusScene::Unlocking;
+-            int movement = easeInOutPercent(segmentProgress(progress, 18, 78));
+-            int openProgress = unlocking ? movement : 100 - movement;
+-            drawLockMechanism3d(slot, frame, openProgress, motifStrength);
+-        }
+-        else
+-        {
+-            uint16_t portalPhase = static_cast<uint16_t>(96 - ((frame * 2) % 96));
+-            int twist = 2 + motifStrength / 20;
+-            int spread = 24 + (motifStrength * 76) / 100;
+-            drawPerspectivePortal(64, 18, portalPhase, 6, twist, spread);
+-        }
+-    }
++    int sceneAmplitude;
++    int sceneStrength;
++    int sceneTwist;
++    int sceneSpeed;
++    waveProfileForScene(currentScene, sceneAmplitude, sceneStrength, sceneTwist, sceneSpeed);
++    int waveAmplitude = 3 + (sceneAmplitude * motifStrength) / 100;
++    int waveStrength = 24 + (sceneStrength * motifStrength) / 100;
++    drawWaveField3d(slot, static_cast<uint16_t>(frame * sceneSpeed), waveAmplitude,
++        waveStrength, slot.index == 0 ? sceneTwist : -sceneTwist);
+ 
+     int flashDistance = positiveAbs(progress - 50);
+     if(flashDistance < 9)
+@@ -1905,7 +1992,7 @@ void Ssd1306StatusDisplay::drawTransitionSequence(const DisplaySlot& slot, const
+ 
+ void Ssd1306StatusDisplay::drawStatusChangeAnimation(const DisplaySlot& slot, const char* title, const char* previousStatus, const char* currentStatus, int64_t now)
+ {
+-    int64_t started = slot.index == 0 ? _lockAnimationStarted : _openerAnimationStarted;
++    int64_t started = slot.index == 0 ? _openerAnimationStarted : _lockAnimationStarted;
+     int elapsed = clampValue(static_cast<int>(now - started), 0, static_cast<int>(STATUS_CHANGE_ANIMATION_MS));
+     int progress = (elapsed * 100) / STATUS_CHANGE_ANIMATION_MS;
+     int exitProgress = easeInOutPercent(segmentProgress(progress, 0, 34));
+@@ -1996,52 +2083,39 @@ void Ssd1306StatusDisplay::drawStackedStatusChangeAnimation(const DisplaySlot& s
+         compactStatusLabel(_hasOpenerStatus ? _openerStatus : nullptr, "UNKNOWN", currentStatus, sizeof(currentStatus));
+     }
+ 
++    char openerStatus[12];
++    char lockStatus[12];
++    compactStatusLabel(_hasOpenerStatus ? _openerStatus : nullptr, "UNKNOWN", openerStatus, sizeof(openerStatus));
++    compactStatusLabel(_hasLockStatus ? _lockStatus : nullptr, "UNKNOWN", lockStatus, sizeof(lockStatus));
++
+     StatusScene scene = statusSceneFor(currentStatus);
+     int exitProgress = easeInOutPercent(segmentProgress(progress, 0, 34));
+-    int revealProgress = easeInOutPercent(segmentProgress(progress, 60, 94));
+-    int motifIn = easeInOutPercent(segmentProgress(progress, 10, 38));
+-    int motifOut = 100 - easeInOutPercent(segmentProgress(progress, 78, 100));
++    int revealProgress = easeInOutPercent(segmentProgress(progress, 54, 94));
++    int motifIn = easeInOutPercent(segmentProgress(progress, 0, 42));
++    int motifOut = 100 - easeInOutPercent(segmentProgress(progress, 76, 100));
+     int motifStrength = motifIn < motifOut ? motifIn : motifOut;
+-
+-    int railHalf = progress < 52
+-        ? 58 - (exitProgress * 46) / 100
+-        : 12 + (revealProgress * 46) / 100;
+-    drawLine(64 - railHalf, 8, 59, 8);
+-    drawLine(69, 8, 64 + railHalf, 8);
+-    drawLine(64 - railHalf, 56, 59, 56);
+-    drawLine(69, 56, 64 + railHalf, 56);
+-
+-    if(motifStrength > 0)
+-    {
+-        bool doorScene = scene == StatusScene::Unlatch || scene == StatusScene::Opening || scene == StatusScene::Open;
+-        bool lockScene = scene == StatusScene::Locked || scene == StatusScene::Locking
+-            || scene == StatusScene::Unlocked || scene == StatusScene::Unlocking;
+-        bool signalScene = scene == StatusScene::RtoActive || scene == StatusScene::CmActive;
+-
+-        if(doorScene)
+-        {
+-            int openProgress = easeInOutPercent(segmentProgress(progress, 16, 80));
+-            drawDoorway3d(slot, frame, openProgress, motifStrength);
+-        }
+-        else if(lockScene)
+-        {
+-            bool unlocking = scene == StatusScene::Unlocked || scene == StatusScene::Unlocking;
+-            int movement = easeInOutPercent(segmentProgress(progress, 16, 80));
+-            drawLockMechanism3d(slot, frame, unlocking ? movement : 100 - movement, motifStrength);
+-        }
+-        else if(signalScene)
+-        {
+-            int pulse = positiveAbs(sineWave(frame * 2, 96, 9));
+-            drawPerspectivePortal(64, 32, frame * 2, 7, 4, 45 + motifStrength / 2);
+-            drawRing3d(slot, frame * 2, 82 + pulse, motifStrength);
+-        }
+-        else
+-        {
+-            drawPerspectivePortal(64, 32, static_cast<uint16_t>(96 - ((frame * 2) % 96)),
+-                8, scene == StatusScene::Blocked ? 7 : 4, 35 + (motifStrength * 65) / 100);
+-            drawRing3d(slot, frame, 62 + motifStrength / 2, motifStrength / 2);
+-        }
+-    }
++    int sceneAmplitude;
++    int sceneStrength;
++    int sceneTwist;
++    int sceneSpeed;
++    waveProfileForScene(scene, sceneAmplitude, sceneStrength, sceneTwist, sceneSpeed);
++    int resonance = positiveAbs(sineWave(frame * 2, 96, 3));
++    int waveAmplitude = 4 + (sceneAmplitude * motifStrength) / 100 + resonance;
++    int waveStrength = 34 + (sceneStrength * motifStrength) / 100;
++    drawWaveField3d(slot, static_cast<uint16_t>(frame * sceneSpeed), waveAmplitude,
++        waveStrength, lockEvent ? -sceneTwist : sceneTwist);
++
++    int railHalf = progress < 50
++        ? 58 - (exitProgress * 42) / 100
++        : 16 + (revealProgress * 42) / 100;
++    drawLine(4, 8, 64 - railHalf, 8);
++    drawLine(64 + railHalf, 8, DISPLAY_WIDTH - 5, 8);
++    drawLine(4, 27, 64 - railHalf, 27);
++    drawLine(64 + railHalf, 27, DISPLAY_WIDTH - 5, 27);
++    drawLine(4, 36, 64 - railHalf, 36);
++    drawLine(64 + railHalf, 36, DISPLAY_WIDTH - 5, 36);
++    drawLine(4, 55, 64 - railHalf, 55);
++    drawLine(64 + railHalf, 55, DISPLAY_WIDTH - 5, 55);
+ 
+     int flashDistance = positiveAbs(progress - 50);
+     if(flashDistance < 8)
+@@ -2055,26 +2129,43 @@ void Ssd1306StatusDisplay::drawStackedStatusChangeAnimation(const DisplaySlot& s
+     drawLine(DISPLAY_WIDTH - 1 - sweep, 59, DISPLAY_WIDTH + 23 - sweep, 59);
+ 
+     fillRect(0, 0, DISPLAY_WIDTH - 1, 7, false);
+-    drawVirtualTextCentered(0, lockEvent ? "LOCK TRANSITION" : "OPENER TRANSITION");
++    fillRect(0, 57, DISPLAY_WIDTH - 1, 63, false);
++    drawVirtualTextCentered(0, "NUKI OPENER", sineWave(frame, 192, 1));
++    drawVirtualTextCentered(57, "NUKI LOCK", sineWave(frame + 61, 224, 1));
++
++    const char* stableStatus = lockEvent ? openerStatus : lockStatus;
++    int stableWidth = bigTextWidth(stableStatus);
++    int stableY = lockEvent ? 11 : 40;
++    int stableX = (DISPLAY_WIDTH - stableWidth) / 2 + sineWave(frame, 224, 1);
++    if(stableWidth < DISPLAY_WIDTH)
++    {
++        stableX = clampValue(stableX, 0, DISPLAY_WIDTH - stableWidth);
++    }
++    fillRect(stableX - 3, stableY - 2, stableX + stableWidth + 3, stableY + 15, false);
++    drawBigTextAt(stableX, stableY, stableStatus);
++    clearTextScan(stableX, stableY, stableWidth, 14, static_cast<uint8_t>(frame + 41));
++
++    int eventY = lockEvent ? 40 : 11;
+ 
+     if(progress < 40)
+     {
+         int width = bigTextWidth(previousStatus);
+         int center = DISPLAY_WIDTH / 2;
+         int halfReveal = (width * (100 - exitProgress)) / 200;
+-        int y = 13 - (exitProgress * 22) / 100;
+-        fillRect(center - halfReveal - 3, y - 2, center + halfReveal + 3, y + 15, false);
++        int y = eventY + sineWave(frame * 2, 80, 1 + (exitProgress * 3) / 100);
++        fillRect(center - halfReveal - 3, eventY - 2, center + halfReveal + 3, eventY + 15, false);
+         drawBigTextClipped((DISPLAY_WIDTH - width) / 2, y, previousStatus,
+             center - halfReveal, center + halfReveal);
+     }
+ 
+-    if(progress > 56)
++    if(progress > 50)
+     {
+         int width = bigTextWidth(currentStatus);
+         int center = DISPLAY_WIDTH / 2;
+         int halfReveal = (width * revealProgress) / 200;
+-        int y = 63 - (revealProgress * 22) / 100;
+-        fillRect(center - halfReveal - 3, y - 2, center + halfReveal + 3, y + 15, false);
++        int settle = ((100 - revealProgress) * 4) / 100;
++        int y = eventY + sineWave(frame * 2 + 29, 72, settle);
++        fillRect(center - halfReveal - 3, eventY - 2, center + halfReveal + 3, eventY + 15, false);
+         drawBigTextClipped((DISPLAY_WIDTH - width) / 2, y, currentStatus,
+             center - halfReveal, center + halfReveal);
+         if(revealProgress > 72)
+@@ -2097,8 +2188,8 @@ void Ssd1306StatusDisplay::drawStackedDoorbellAnimation(const DisplaySlot& slot,
+         int progress = (elapsed * 100) / 2600;
+         int eased = easeInOutPercent(progress);
+         int amplitude = 9 - (eased * 5) / 100;
+-        int spread = 25 + (eased * 75) / 100;
+-        drawPerspectivePortal(64, 32, phase * 2, 8, 5, spread);
++        int fieldAmplitude = 3 + (eased * 11) / 100;
++        drawWaveField3d(slot, phase * 2, fieldAmplitude, 42 + eased / 2, 3 + eased / 18);
+         drawSineRibbon(17, amplitude, phase * 2, 80, 1);
+         drawSineRibbon(47, amplitude, phase * 2 + 40, 80, 1);
+ 
+@@ -2130,8 +2221,8 @@ void Ssd1306StatusDisplay::drawStackedDoorbellAnimation(const DisplaySlot& slot,
+         int progress = ((elapsed - 2600) * 100) / 3900;
+         int eased = easeInOutPercent(progress);
+         int pulse = positiveAbs(sineWave(phase * 2, 112, 7));
+-        drawPerspectivePortal(64, 32, phase * 2, 7, 4, 38 + eased / 2);
+-        drawRing3d(slot, phase * 2, 72 + (eased * 34) / 100 + pulse, 55 + eased / 2);
++        drawWaveField3d(slot, phase * 2, 8 + (eased * 7) / 100 + pulse,
++            58 + eased / 2, 5 + eased / 24);
+ 
+         int rail = 14 + (eased * 44) / 100;
+         drawLine(64 - rail, 8, 57, 8);
+@@ -2156,8 +2247,9 @@ void Ssd1306StatusDisplay::drawStackedDoorbellAnimation(const DisplaySlot& slot,
+         int attack = easeInOutPercent(segmentProgress(beatProgress, 0, 22));
+         int decay = 100 - easeInOutPercent(segmentProgress(beatProgress, 22, 100));
+         int envelope = attack < decay ? attack : decay;
+-        drawPerspectivePortal(64, 32, phase * 2, 8, 5, 62 + envelope / 3);
+-        drawRing3d(slot, phase * 2, 92 + (envelope * 38) / 100, 100);
++        drawWaveField3d(slot, phase * 3, 10 + (envelope * 8) / 100,
++            88 + envelope / 8, 7 + envelope / 28);
++        drawSineRibbon(32, 5 + envelope / 18, phase * 3 + 32, 96, envelope > 72 ? 2 : 1);
+ 
+         if(beatProgress < 16)
+         {
+@@ -2178,10 +2270,8 @@ void Ssd1306StatusDisplay::drawStackedDoorbellAnimation(const DisplaySlot& slot,
+ 
+     int progress = ((elapsed - 11200) * 100) / (DOORBELL_MESSAGE_MS - 11200);
+     int eased = easeInOutPercent(progress);
+-    int scale = 112 - (eased * 77) / 100;
+-    drawPerspectivePortal(64, 32, static_cast<uint16_t>(96 - ((phase * 2) % 96)),
+-        7, 4, 100 - (eased * 65) / 100);
+-    drawRing3d(slot, phase * 2, scale, 100 - eased / 2);
++    drawWaveField3d(slot, phase * 2, 15 - (eased * 11) / 100,
++        100 - (eased * 60) / 100, 8 - (eased * 5) / 100);
+ 
+     int rail = 58 - (eased * 44) / 100;
+     drawLine(64 - rail, 8, 57, 8);
+@@ -2209,6 +2299,8 @@ void Ssd1306StatusDisplay::drawDoorbellAnimation(const DisplaySlot& slot, int64_
+         int eased = easeInOutPercent(progress);
+         int amplitude = 7 - (eased * 5) / 100;
+         int aperture = 5 + (eased * 46) / 100;
++        drawWaveField3d(slot, phase * 2, 3 + (eased * 8) / 100,
++            40 + eased / 2, slot.index == 0 ? 5 : -5);
+         drawSineRibbon(12, amplitude, phase * 2, 72, 1);
+         drawSineRibbon(24, amplitude, phase * 2 + 36, 72, 1);
+         drawLine(64 - aperture, 7, 59, 7);
+@@ -2235,10 +2327,9 @@ void Ssd1306StatusDisplay::drawDoorbellAnimation(const DisplaySlot& slot, int64_
+     {
+         int progress = ((elapsed - 2600) * 100) / 3900;
+         int eased = easeInOutPercent(progress);
+-        int spread = 30 + (eased * 70) / 100;
+-        int twist = 3 + (eased * 6) / 100;
+-        drawPerspectivePortal(64, 18, phase * 2, 7, slot.index == 0 ? twist : -twist, spread);
+-        drawRing3d(slot, phase * 2, 55 + (eased * 48) / 100, 40 + eased / 2);
++        int pulse = positiveAbs(sineWave(phase * 2, 112, 5));
++        drawWaveField3d(slot, phase * 2, 7 + (eased * 6) / 100 + pulse,
++            55 + eased / 2, slot.index == 0 ? 7 : -7);
+ 
+         int rail = 12 + (eased * 46) / 100;
+         drawLine(64 - rail, 8, 57, 8);
+@@ -2269,8 +2360,8 @@ void Ssd1306StatusDisplay::drawDoorbellAnimation(const DisplaySlot& slot, int64_
+         int attack = easeInOutPercent(segmentProgress(beatProgress, 0, 22));
+         int decay = 100 - easeInOutPercent(segmentProgress(beatProgress, 22, 100));
+         int envelope = attack < decay ? attack : decay;
+-        drawPerspectivePortal(64, 18, phase * 2, 6, 4, 55 + envelope / 3);
+-        drawRing3d(slot, phase * 2, 85 + (envelope * 42) / 100, 100);
++        drawWaveField3d(slot, phase * 3, 9 + (envelope * 7) / 100,
++            86 + envelope / 8, slot.index == 0 ? 9 : -9);
+ 
+         if(beatProgress < 18)
+         {
+@@ -2290,9 +2381,8 @@ void Ssd1306StatusDisplay::drawDoorbellAnimation(const DisplaySlot& slot, int64_
+ 
+     int progress = ((elapsed - 11200) * 100) / (DOORBELL_MESSAGE_MS - 11200);
+     int eased = easeInOutPercent(progress);
+-    int spread = 100 - (eased * 62) / 100;
+-    drawPerspectivePortal(64, 18, static_cast<uint16_t>(96 - ((phase * 2) % 96)), 6, 4, spread);
+-    drawRing3d(slot, phase * 2, 110 - (eased * 75) / 100, 100 - eased / 2);
++    drawWaveField3d(slot, phase * 2, 14 - (eased * 10) / 100,
++        100 - (eased * 58) / 100, slot.index == 0 ? 8 : -8);
+ 
+     int rail = 58 - (eased * 36) / 100;
+     drawLine(64 - rail, 8, 57, 8);
+diff --git "a/src/Ssd1306StatusDisplay.h" "b/src/Ssd1306StatusDisplay.h"
+index 6e077aa..73570bf 100644
+--- "a/src/Ssd1306StatusDisplay.h"
++++ "b/src/Ssd1306StatusDisplay.h"
+@@ -64,6 +64,7 @@ private:
+     void drawStackedStatusChangeAnimation(const DisplaySlot& slot, bool lockEvent, int64_t now);
+     void drawPerspectivePortal(int centerX, int centerY, uint16_t phase, uint8_t layers, int twist, int spread);
+     void drawSineRibbon(int centerY, int amplitude, int phase, int wavelength, uint8_t thickness);
++    void drawWaveField3d(const DisplaySlot& slot, uint16_t phase, int amplitude, int strength, int twist);
+     void fillDitheredRect(int x0, int y0, int x1, int y1, uint8_t level, uint8_t phase);
+     void fillDitheredTriangle(int x0, int y0, int x1, int y1, int x2, int y2, uint8_t level, uint8_t phase);
+     void drawLockMechanism3d(const DisplaySlot& slot, uint16_t phase, int openProgress, int strength);
+diff --git "a/src/WebCfgServer.cpp" "b/src/WebCfgServer.cpp"
+index ba2f26c..0115e5f 100644
+--- "a/src/WebCfgServer.cpp"
++++ "b/src/WebCfgServer.cpp"
+@@ -6483,7 +6483,7 @@ esp_err_t WebCfgServer::buildInfoHtml(PsychicRequest *request, PsychicResponse*
+ #endif
+     response.print("\nBuild date: ");
+     response.print(NUKI_HUB_DATE);
+-    response.print("\nWS2812/OLED patch: 021-aero");
++    response.print("\nWS2812/OLED patch: 022-wave");
+     response.print("\nUpdater version: ");
+     response.print(_preferences->getString(preference_updater_version, ""));
+     response.print("\nUpdater build: ");

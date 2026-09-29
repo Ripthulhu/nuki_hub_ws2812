@@ -1,4 +1,5 @@
 #include "NukiRetryHandler.h"
+#include "Arduino.h"
 #include "Logger.h"
 
 NukiRetryHandler::NukiRetryHandler(std::string reference, Gpio* gpio, std::vector<uint8_t> pinsComm, std::vector<uint8_t> pinsCommError, int nrOfRetries, int retryDelay)
@@ -52,6 +53,7 @@ const Nuki::CmdResult NukiRetryHandler::retryComm(std::function<Nuki::CmdResult(
 
 void NukiRetryHandler::setCommPins(const uint8_t& value)
 {
+    _gpio->setWs2812TriggerState(Ws2812Trigger::BluetoothComm, value == HIGH);
     for (uint8_t pin : _pinsComm)
     {
         _gpio->setPinOutput(pin, value);
@@ -60,10 +62,9 @@ void NukiRetryHandler::setCommPins(const uint8_t& value)
 
 void NukiRetryHandler::setCommErrorPins(const uint8_t& value)
 {
+    _gpio->setWs2812TriggerState(Ws2812Trigger::BluetoothCommError, value == HIGH);
     for (uint8_t pin : _pinsCommError)
     {
         _gpio->setPinOutput(pin, value);
     }
 }
-
-

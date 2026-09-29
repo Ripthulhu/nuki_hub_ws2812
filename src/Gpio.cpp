@@ -1,4 +1,6 @@
 #include <esp32-hal.h>
+#include <algorithm>
+#include "driver/gpio.h"
 #include "Gpio.h"
 #include "Config.h"
 #include "Arduino.h"
@@ -11,10 +13,53 @@
 
 Gpio* Gpio::_inst = nullptr;
 
+namespace
+{
+bool isSsd1306DisplayPin(Preferences* preferences, int pin)
+{
+    if(preferences == nullptr || pin < 0)
+    {
+        return false;
+    }
+
+    if(preferences->getBool(preference_ssd1306_enabled, false) &&
+            (pin == preferences->getInt(preference_ssd1306_sda, -1) ||
+             pin == preferences->getInt(preference_ssd1306_scl, -1)))
+    {
+        return true;
+    }
+
+    return preferences->getBool(preference_ssd1306_second_enabled, false) &&
+           (pin == preferences->getInt(preference_ssd1306_second_sda, -1) ||
+            pin == preferences->getInt(preference_ssd1306_second_scl, -1));
+}
+
+void addSsd1306DisplayPins(Preferences* preferences, std::vector<int>& disabledPins, char* enabledKey, char* sdaKey, char* sclKey)
+{
+    if(preferences == nullptr || !preferences->getBool(enabledKey, false))
+    {
+        return;
+    }
+
+    int sdaPin = preferences->getInt(sdaKey, -1);
+    int sclPin = preferences->getInt(sclKey, -1);
+    if(sdaPin >= 0 && sdaPin < GPIO_NUM_MAX && std::find(disabledPins.begin(), disabledPins.end(), sdaPin) == disabledPins.end())
+    {
+        disabledPins.push_back(sdaPin);
+    }
+    if(sclPin >= 0 && sclPin < GPIO_NUM_MAX && std::find(disabledPins.begin(), disabledPins.end(), sclPin) == disabledPins.end())
+    {
+        disabledPins.push_back(sclPin);
+    }
+}
+}
+
 Gpio::Gpio(Preferences* preferences)
     : _preferences(preferences)
 {
     _inst = this;
+    _ws2812 = new Ws2812StatusLed(preferences);
+    _statusDisplay = new Ssd1306StatusDisplay(preferences);
     _inst->init();
 }
 
@@ -24,6 +69,10 @@ bool Gpio::isTriggered(const PinEntry& entry)
 //    Log->println(" ------------ ");
 
     const int threshold = 3;
+    if(entry.pin >= _triggerState.size())
+    {
+        return false;
+    }
 
     uint8_t state = digitalRead(entry.pin);
     uint8_t lastState = (_triggerState[entry.pin] & 0x80) >> 7;
@@ -113,13 +162,45 @@ void Gpio::isrOnTimer()
 
 void Gpio::init()
 {
-    _inst->_triggerState.reserve(_inst->availablePins().size());
-    for(int i=0; i<_inst->availablePins().size(); i++)
+    _inst->_triggerState.assign(GPIO_NUM_MAX, 0);
+    if(_inst->_ws2812 != nullptr)
     {
-        _inst->_triggerState.push_back(0);
+        _inst->_ws2812->begin();
     }
+    if(_inst->_statusDisplay != nullptr)
+    {
+        _inst->_statusDisplay->begin();
+    }
+    _inst->startWs2812Task();
 
     _inst->setPins();
+}
+
+void Gpio::startWs2812Task()
+{
+    if(_ws2812 == nullptr || _ws2812Task != nullptr)
+    {
+        return;
+    }
+
+    xTaskCreate(ws2812Task, "ws2812", 3072, this, 1, &_ws2812Task);
+}
+
+void Gpio::ws2812Task(void* parameter)
+{
+    Gpio* gpio = static_cast<Gpio*>(parameter);
+    while(true)
+    {
+        if(gpio != nullptr && gpio->_ws2812 != nullptr)
+        {
+            gpio->_ws2812->update();
+        }
+        if(gpio != nullptr && gpio->_statusDisplay != nullptr)
+        {
+            gpio->_statusDisplay->update();
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
 }
 
 void Gpio::setPins()
@@ -184,6 +265,8 @@ void Gpio::setPins()
         case PinRole::OutputHighBluetoothComm:
             pinMode(entry.pin, OUTPUT);
             break;
+        case PinRole::Ws2812Data:
+        case PinRole::Ssd1306I2c:
         case PinRole::Ethernet:
         default:
             break;
@@ -239,10 +322,6 @@ void Gpio::loadPinConfiguration()
 
         if(std::find(disabledPins.begin(), disabledPins.end(), entry.pin) == disabledPins.end())
         {
-            if(entry.role == PinRole::Ethernet)
-            {
-                entry.role = PinRole::Disabled;
-            }
             entry.role = (PinRole) serialized[(i * 2 + 1)];
             Log->println("Not found in Ethernet disabled pins");
             Log->print("Role: ");
@@ -250,14 +329,32 @@ void Gpio::loadPinConfiguration()
         }
         else
         {
-            entry.role = PinRole::Ethernet;
+            if(isSsd1306DisplayPin(_preferences, entry.pin))
+            {
+                entry.role = PinRole::Ssd1306I2c;
+            }
+            else
+            {
+                entry.role = PinRole::Ethernet;
+            }
             Log->println("Found in Ethernet disabled pins");
             Log->print("Role: ");
             Log->println(getRoleDescription(entry.role));
         }
         if(entry.role != PinRole::Disabled)
         {
-            _pinConfiguration.push_back(entry);
+            if(entry.role == PinRole::Ws2812Data)
+            {
+                _preferences->putInt(preference_ws2812_gpio, entry.pin);
+            }
+            else if(entry.role == PinRole::Ssd1306I2c)
+            {
+                // I2C display pins are configured through dedicated SSD1306 settings.
+            }
+            else
+            {
+                _pinConfiguration.push_back(entry);
+            }
         }
     }
 }
@@ -370,6 +467,9 @@ const std::vector<int> Gpio::getDisabledPins() const
         break;
     }
 
+    addSsd1306DisplayPins(_preferences, disabledPins, preference_ssd1306_enabled, preference_ssd1306_sda, preference_ssd1306_scl);
+    addSsd1306DisplayPins(_preferences, disabledPins, preference_ssd1306_second_enabled, preference_ssd1306_second_sda, preference_ssd1306_second_scl);
+
     Log->print("GPIO Boot button and Ethernet disabled pins:");
     for_each_n(disabledPins.begin(), disabledPins.size(),
                [](int x)
@@ -388,6 +488,7 @@ void Gpio::savePinConfiguration(const std::vector<PinEntry> &pinConfiguration)
     memset(serialized, 0, sizeof(serialized));
 
     std::vector<int> disabledPins = getDisabledPins();
+    int ws2812Pin = -1;
 
     int len = pinConfiguration.size();
     for(int i=0; i < len; i++)
@@ -396,18 +497,33 @@ void Gpio::savePinConfiguration(const std::vector<PinEntry> &pinConfiguration)
         Log->print("Pin ");
         Log->println(entry.pin);
 
+        if(entry.role == PinRole::Ws2812Data)
+        {
+            ws2812Pin = entry.pin;
+            Log->print("Role: ");
+            Log->println(getRoleDescription(entry.role));
+            continue;
+        }
+
         if(std::find(disabledPins.begin(), disabledPins.end(), entry.pin) != disabledPins.end())
         {
             serialized[i * 2] = entry.pin;
-            serialized[i * 2 + 1] = (int8_t)PinRole::Ethernet;
+            if(isSsd1306DisplayPin(_preferences, entry.pin))
+            {
+                serialized[i * 2 + 1] = (int8_t)PinRole::Ssd1306I2c;
+            }
+            else
+            {
+                serialized[i * 2 + 1] = (int8_t)PinRole::Ethernet;
+            }
             Log->println("Found in Ethernet disabled pins");
             Log->print("Role: ");
-            Log->println(getRoleDescription(PinRole::Ethernet));
+            Log->println(getRoleDescription((PinRole)serialized[i * 2 + 1]));
 
         }
         else
         {
-            if(entry.role != PinRole::Disabled && entry.role != PinRole::Ethernet)
+            if(entry.role != PinRole::Disabled && entry.role != PinRole::Ethernet && entry.role != PinRole::Ws2812Data && entry.role != PinRole::Ssd1306I2c)
             {
                 serialized[i * 2] = entry.pin;
                 serialized[i * 2 + 1] = (int8_t) entry.role;
@@ -418,7 +534,10 @@ void Gpio::savePinConfiguration(const std::vector<PinEntry> &pinConfiguration)
         }
     }
 
+    _preferences->putInt(preference_ws2812_gpio, ws2812Pin);
     _preferences->putBytes(preference_gpio_configuration, serialized, sizeof(serialized));
+    reloadWs2812();
+    reloadStatusDisplay();
 }
 
 const std::vector<PinEntry> &Gpio::pinConfiguration() const
@@ -428,6 +547,16 @@ const std::vector<PinEntry> &Gpio::pinConfiguration() const
 
 const PinRole Gpio::getPinRole(const int &pin) const
 {
+    if(pin >= 0 && _preferences->getInt(preference_ws2812_gpio, -1) == pin)
+    {
+        return PinRole::Ws2812Data;
+    }
+
+    if(isSsd1306DisplayPin(_preferences, pin))
+    {
+        return PinRole::Ssd1306I2c;
+    }
+
     for(const auto& pinEntry : _pinConfiguration)
     {
         if(pinEntry.pin == pin)
@@ -509,6 +638,10 @@ String Gpio::getRoleDescription(const PinRole& role) const
         return "Output: High on bluetooth communication active";
     case PinRole::OutputHighBluetoothCommError:
         return "Output: High on bluetooth communication error";
+    case PinRole::Ws2812Data:
+        return "WS2812/NeoPixel data";
+    case PinRole::Ssd1306I2c:
+        return "SSD1306 I2C";
     default:
         return "Unknown";
     }
@@ -559,6 +692,8 @@ GpioAction Gpio::getGpioAction(const PinRole &role) const
     case PinRole::OutputHighNetworkConnected:
     case PinRole::OutputHighBluetoothComm:
     case PinRole::OutputHighBluetoothCommError:
+    case PinRole::Ws2812Data:
+    case PinRole::Ssd1306I2c:
     default:
         return GpioAction::None;
     }
@@ -582,6 +717,75 @@ void Gpio::getConfigurationText(String& text, const std::vector<PinEntry>& pinCo
             text.concat(linebreak);
         }
     }
+
+    int ws2812Pin = _preferences->getInt(preference_ws2812_gpio, -1);
+    if(ws2812Pin > -1)
+    {
+        text.concat("GPIO ");
+        text.concat(ws2812Pin);
+        if(ws2812Pin < 10)
+        {
+            text.concat(' ');
+        }
+        text.concat(": ");
+        text.concat(getRoleDescription(PinRole::Ws2812Data));
+        text.concat(linebreak);
+    }
+
+    if(_preferences->getBool(preference_ssd1306_enabled, false))
+    {
+        int sdaPin = _preferences->getInt(preference_ssd1306_sda, -1);
+        int sclPin = _preferences->getInt(preference_ssd1306_scl, -1);
+        if(sdaPin > -1)
+        {
+            text.concat("GPIO ");
+            text.concat(sdaPin);
+            if(sdaPin < 10)
+            {
+                text.concat(' ');
+            }
+            text.concat(": SSD1306 display 1 SDA");
+            text.concat(linebreak);
+        }
+        if(sclPin > -1)
+        {
+            text.concat("GPIO ");
+            text.concat(sclPin);
+            if(sclPin < 10)
+            {
+                text.concat(' ');
+            }
+            text.concat(": SSD1306 display 1 SCL");
+            text.concat(linebreak);
+        }
+    }
+    if(_preferences->getBool(preference_ssd1306_second_enabled, false))
+    {
+        int sdaPin = _preferences->getInt(preference_ssd1306_second_sda, -1);
+        int sclPin = _preferences->getInt(preference_ssd1306_second_scl, -1);
+        if(sdaPin > -1)
+        {
+            text.concat("GPIO ");
+            text.concat(sdaPin);
+            if(sdaPin < 10)
+            {
+                text.concat(' ');
+            }
+            text.concat(": SSD1306 display 2 SDA");
+            text.concat(linebreak);
+        }
+        if(sclPin > -1)
+        {
+            text.concat("GPIO ");
+            text.concat(sclPin);
+            if(sclPin < 10)
+            {
+                text.concat(' ');
+            }
+            text.concat(": SSD1306 display 2 SCL");
+            text.concat(linebreak);
+        }
+    }
 }
 
 const std::vector<PinRole>& Gpio::getAllRoles() const
@@ -600,6 +804,98 @@ void Gpio::notify(const GpioAction &action, const int& pin)
 void Gpio::addCallback(std::function<void(const GpioAction&, const int&)> callback)
 {
     _callbacks.push_back(callback);
+}
+
+void Gpio::update()
+{
+    if(_ws2812 != nullptr && _ws2812Task == nullptr)
+    {
+        _ws2812->update();
+    }
+    if(_statusDisplay != nullptr)
+    {
+        _statusDisplay->update();
+    }
+}
+
+void Gpio::reloadWs2812()
+{
+    if(_ws2812 != nullptr)
+    {
+        _ws2812->reload();
+    }
+}
+
+void Gpio::reloadStatusDisplay()
+{
+    if(_statusDisplay != nullptr)
+    {
+        _statusDisplay->reload();
+    }
+}
+
+void Gpio::testWs2812()
+{
+    if(_ws2812 != nullptr)
+    {
+        _ws2812->test();
+    }
+}
+
+void Gpio::testStatusDisplay()
+{
+    if(_statusDisplay != nullptr)
+    {
+        _statusDisplay->test();
+    }
+}
+
+void Gpio::triggerWs2812(Ws2812Trigger trigger)
+{
+    if(_ws2812 != nullptr)
+    {
+        _ws2812->trigger(trigger);
+    }
+}
+
+void Gpio::setStatusDisplayConnectivity(bool networkConnected, bool mqttConnected)
+{
+    if(_statusDisplay != nullptr)
+    {
+        _statusDisplay->setConnectivity(networkConnected, mqttConnected);
+    }
+}
+
+void Gpio::setStatusDisplayLockStatus(const char* status)
+{
+    if(_statusDisplay != nullptr)
+    {
+        _statusDisplay->setLockStatus(status);
+    }
+}
+
+void Gpio::setStatusDisplayOpenerStatus(const char* status)
+{
+    if(_statusDisplay != nullptr)
+    {
+        _statusDisplay->setOpenerStatus(status);
+    }
+}
+
+void Gpio::triggerStatusDisplayDoorbell(bool locked)
+{
+    if(_statusDisplay != nullptr)
+    {
+        _statusDisplay->triggerDoorbell(locked);
+    }
+}
+
+void Gpio::setWs2812TriggerState(Ws2812Trigger trigger, bool active)
+{
+    if(_ws2812 != nullptr)
+    {
+        _ws2812->setTriggerState(trigger, active);
+    }
 }
 
 void Gpio::setPinOutput(const uint8_t& pin, const uint8_t& state)

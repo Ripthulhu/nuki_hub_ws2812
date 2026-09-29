@@ -1,0 +1,471 @@
+diff --git a/src/Ssd1306StatusDisplay.h b/src/Ssd1306StatusDisplay.h
+index 73eed79..7657f57 100644
+--- a/src/Ssd1306StatusDisplay.h
++++ b/src/Ssd1306StatusDisplay.h
+@@ -51,8 +51,17 @@ private:
+     void renderSlot(const DisplaySlot& slot, int64_t now);
+     void flushSlot(const DisplaySlot& slot);
+     void clearBuffer();
++    void drawDoorbellAnimation(const DisplaySlot& slot, int64_t now);
+     void drawText(uint8_t line, const char* text);
++    void drawTextAt(uint8_t x, uint8_t page, const char* text);
++    void drawTextCentered(uint8_t line, const char* text);
+     void drawChar(uint8_t x, uint8_t page, char character);
++    void drawBigTextCentered(uint8_t y, const char* text);
++    void drawBigChar(uint8_t x, uint8_t y, char character);
++    void setPixel(int x, int y, bool on = true);
++    void drawLine(int x0, int y0, int x1, int y1);
++    void drawRect(int x0, int y0, int x1, int y1);
++    void fillRect(int x0, int y0, int x1, int y1, bool on);
+     void copyStatus(char* target, size_t targetSize, const char* source);
+     bool setText(char* target, size_t targetSize, const char* source);
+     void sendCommand(const DisplaySlot& slot, uint8_t command);
+@@ -69,6 +78,8 @@ private:
+     bool _hasOpenerStatus = false;
+     int64_t _lastRefresh = 0;
+     int64_t _messageUntil = 0;
++    int64_t _doorbellStarted = 0;
++    bool _doorbellLocked = false;
+     DisplaySlot _slots[DISPLAY_COUNT];
+ 
+     char _lockStatus[18] = "UNKNOWN";
+diff --git a/src/Ssd1306StatusDisplay.cpp b/src/Ssd1306StatusDisplay.cpp
+index 910f4a7..b65bab0 100644
+--- a/src/Ssd1306StatusDisplay.cpp
++++ b/src/Ssd1306StatusDisplay.cpp
+@@ -17,11 +17,13 @@ constexpr int DEFAULT_ADDRESS = 0x3c;
+ constexpr int SECOND_DEFAULT_ADDRESS = 0x3c;
+ constexpr int64_t MIN_REFRESH_INTERVAL = 200;
+ constexpr int64_t IDLE_REFRESH_INTERVAL = 1000;
++constexpr int64_t DOORBELL_FRAME_INTERVAL = 33;
+ constexpr int64_t DOORBELL_MESSAGE_MS = 10000;
+ constexpr int64_t CONFIGURE_RETRY_INTERVAL = 5000;
+ constexpr uint8_t DISPLAY_WIDTH = 128;
+ constexpr uint8_t DISPLAY_PAGES = 4;
+ constexpr uint16_t DISPLAY_BUFFER_SIZE = DISPLAY_WIDTH * DISPLAY_PAGES;
++constexpr uint8_t I2C_DATA_CHUNK = 32;
+ 
+ const char GLYPHS[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:-./!?_";
+ 
+@@ -126,6 +128,104 @@ int clampAddress(int address)
+     }
+     return address;
+ }
++
++int textWidth(const char* text)
++{
++    if(text == nullptr || text[0] == '\0')
++    {
++        return 0;
++    }
++
++    return (int)strlen(text) * 6 - 1;
++}
++
++int bigTextWidth(const char* text)
++{
++    if(text == nullptr || text[0] == '\0')
++    {
++        return 0;
++    }
++
++    return (int)strlen(text) * 12 - 2;
++}
++
++void copyLabel(char* target, size_t targetSize, const char* source)
++{
++    if(target == nullptr || targetSize == 0)
++    {
++        return;
++    }
++
++    if(source == nullptr)
++    {
++        target[0] = '\0';
++        return;
++    }
++
++    size_t i = 0;
++    for(; source[i] != '\0' && i + 1 < targetSize; i++)
++    {
++        target[i] = source[i];
++    }
++    target[i] = '\0';
++}
++
++void compactStatusLabel(const char* source, const char* fallback, char* target, size_t targetSize)
++{
++    if(source == nullptr || source[0] == '\0')
++    {
++        copyLabel(target, targetSize, fallback);
++    }
++    else if(strstr(source, "UNLOCKING") != nullptr)
++    {
++        copyLabel(target, targetSize, "UNLOCKING");
++    }
++    else if(strstr(source, "UNLOCKED") != nullptr)
++    {
++        copyLabel(target, targetSize, "UNLOCKED");
++    }
++    else if(strstr(source, "LOCKING") != nullptr)
++    {
++        copyLabel(target, targetSize, "LOCKING");
++    }
++    else if(strstr(source, "LOCKED") != nullptr)
++    {
++        copyLabel(target, targetSize, "LOCKED");
++    }
++    else if(strstr(source, "UNLATCH") != nullptr)
++    {
++        copyLabel(target, targetSize, "UNLATCH");
++    }
++    else if(strstr(source, "MOTOR") != nullptr || strstr(source, "BLOCK") != nullptr)
++    {
++        copyLabel(target, targetSize, "BLOCKED");
++    }
++    else if(strstr(source, "RTO") != nullptr)
++    {
++        copyLabel(target, targetSize, "RTO ACTIVE");
++    }
++    else if(strstr(source, "CM") != nullptr)
++    {
++        copyLabel(target, targetSize, "CM ACTIVE");
++    }
++    else if(strstr(source, "OPENING") != nullptr)
++    {
++        copyLabel(target, targetSize, "OPENING");
++    }
++    else if(strstr(source, "OPEN") != nullptr)
++    {
++        copyLabel(target, targetSize, "OPEN");
++    }
++    else
++    {
++        copyLabel(target, targetSize, source);
++    }
++}
++
++int positiveAbs(int value)
++{
++    return value < 0 ? -value : value;
++}
+ }
+ 
+ Ssd1306StatusDisplay::Ssd1306StatusDisplay(Preferences* preferences)
+@@ -355,10 +455,12 @@ void Ssd1306StatusDisplay::update()
+     {
+         _messageUntil = 0;
+         _message[0] = '\0';
++        _doorbellStarted = 0;
+         _dirty = true;
+     }
+ 
+-    int64_t refreshInterval = _dirty ? MIN_REFRESH_INTERVAL : IDLE_REFRESH_INTERVAL;
++    bool doorbellActive = _doorbellStarted > 0 && _messageUntil > 0;
++    int64_t refreshInterval = doorbellActive ? DOORBELL_FRAME_INTERVAL : (_dirty ? MIN_REFRESH_INTERVAL : IDLE_REFRESH_INTERVAL);
+     if(now - _lastRefresh < refreshInterval)
+     {
+         return;
+@@ -378,60 +480,31 @@ void Ssd1306StatusDisplay::update()
+ 
+ void Ssd1306StatusDisplay::renderSlot(const DisplaySlot& slot, int64_t now)
+ {
+-    (void)now;
+     clearBuffer();
+ 
+-    char line[22];
+-    if(slot.index == 0)
++    if(_doorbellStarted > 0 && _messageUntil > 0)
+     {
+-        drawText(0, "DISPLAY 1 LOCK");
+-        if(_hasLockStatus)
+-        {
+-            snprintf(line, sizeof(line), "LOCK:%s", _lockStatus);
+-        }
+-        else
+-        {
+-            snprintf(line, sizeof(line), "LOCK:UNKNOWN");
+-        }
+-        drawText(1, line);
+-
+-        snprintf(line, sizeof(line), "NET:%s", _networkConnected ? "OK" : "--");
+-        drawText(2, line);
+-
+-        if(_messageUntil > 0 && _message[0] != '\0')
+-        {
+-            drawText(3, _message);
+-        }
+-        else
+-        {
+-            snprintf(line, sizeof(line), "MQTT:%s", _mqttConnected ? "OK" : "--");
+-            drawText(3, line);
+-        }
++        drawDoorbellAnimation(slot, now);
+         return;
+     }
+ 
+-    drawText(0, "DISPLAY 2 OPENER");
+-    if(_hasOpenerStatus)
+-    {
+-        snprintf(line, sizeof(line), "OPEN:%s", _openerStatus);
+-    }
+-    else
++    char line[22];
++    char status[12];
++    if(slot.index == 0)
+     {
+-        snprintf(line, sizeof(line), "OPEN:UNKNOWN");
+-    }
+-    drawText(1, line);
++        compactStatusLabel(_hasLockStatus ? _lockStatus : nullptr, "UNKNOWN", status, sizeof(status));
++        drawTextCentered(0, "NUKI LOCK");
++        drawBigTextCentered(10, status);
+ 
+-    snprintf(line, sizeof(line), "NET:%s MQTT:%s", _networkConnected ? "OK" : "--", _mqttConnected ? "OK" : "--");
+-    drawText(2, line);
+-
+-    if(_messageUntil > 0 && _message[0] != '\0')
+-    {
+-        drawText(3, _message);
+-    }
+-    else
+-    {
+-        drawText(3, "DOORBELL READY");
++        snprintf(line, sizeof(line), "NET:%s MQTT:%s", _networkConnected ? "OK" : "--", _mqttConnected ? "OK" : "--");
++        drawTextCentered(3, line);
++        return;
+     }
++
++    compactStatusLabel(_hasOpenerStatus ? _openerStatus : nullptr, "UNKNOWN", status, sizeof(status));
++    drawTextCentered(0, "NUKI OPENER");
++    drawBigTextCentered(10, status);
++    drawTextCentered(3, "DOORBELL READY");
+ }
+ 
+ void Ssd1306StatusDisplay::flushSlot(const DisplaySlot& slot)
+@@ -455,7 +528,7 @@ void Ssd1306StatusDisplay::flushSlot(const DisplaySlot& slot)
+     uint16_t offset = 0;
+     while(offset < DISPLAY_BUFFER_SIZE)
+     {
+-        uint8_t chunk = DISPLAY_BUFFER_SIZE - offset > 16 ? 16 : DISPLAY_BUFFER_SIZE - offset;
++        uint8_t chunk = DISPLAY_BUFFER_SIZE - offset > I2C_DATA_CHUNK ? I2C_DATA_CHUNK : DISPLAY_BUFFER_SIZE - offset;
+         wire.beginTransmission(slot.address);
+         wire.write(0x40);
+         for(uint8_t i = 0; i < chunk; i++)
+@@ -467,6 +540,39 @@ void Ssd1306StatusDisplay::flushSlot(const DisplaySlot& slot)
+     }
+ }
+ 
++void Ssd1306StatusDisplay::drawDoorbellAnimation(const DisplaySlot& slot, int64_t now)
++{
++    uint8_t frame = static_cast<uint8_t>(((now - _doorbellStarted) / DOORBELL_FRAME_INTERVAL) % 30);
++    uint8_t phase = static_cast<uint8_t>((frame + slot.index * 7) % 30);
++    int pulse = phase < 15 ? phase : 29 - phase;
++    int skew = static_cast<int>(phase) - 15;
++
++    int outerHalfW = 50 + pulse;
++    int outerHalfH = 12 + pulse / 4;
++    int innerHalfW = 18 + pulse / 2;
++    int innerHalfH = 5 + pulse / 5;
++    int innerShift = skew / 2;
++    int centerX = 64;
++    int centerY = 16;
++
++    drawRect(centerX - outerHalfW, centerY - outerHalfH, centerX + outerHalfW, centerY + outerHalfH);
++    drawRect(centerX - innerHalfW + innerShift, centerY - innerHalfH, centerX + innerHalfW + innerShift, centerY + innerHalfH);
++
++    drawLine(centerX - outerHalfW, centerY - outerHalfH, centerX - innerHalfW + innerShift, centerY - innerHalfH);
++    drawLine(centerX + outerHalfW, centerY - outerHalfH, centerX + innerHalfW + innerShift, centerY - innerHalfH);
++    drawLine(centerX - outerHalfW, centerY + outerHalfH, centerX - innerHalfW + innerShift, centerY + innerHalfH);
++    drawLine(centerX + outerHalfW, centerY + outerHalfH, centerX + innerHalfW + innerShift, centerY + innerHalfH);
++
++    int sweep = (phase * 4) % DISPLAY_WIDTH;
++    drawLine(sweep - 16, 0, DISPLAY_WIDTH - sweep / 2, 31);
++    drawLine(DISPLAY_WIDTH - sweep, 0, sweep / 2, 31);
++
++    fillRect(32, 8, 96, 24, false);
++    drawTextCentered(0, (frame / 3) % 2 == 0 ? "DOORBELL" : "RING RING");
++    drawBigTextCentered(10, "RING!");
++    drawTextCentered(3, _doorbellLocked ? "LOCKED" : "OPEN");
++}
++
+ void Ssd1306StatusDisplay::drawText(uint8_t line, const char* text)
+ {
+     if(line >= DISPLAY_PAGES || text == nullptr)
+@@ -474,11 +580,153 @@ void Ssd1306StatusDisplay::drawText(uint8_t line, const char* text)
+         return;
+     }
+ 
+-    uint8_t x = 0;
+-    for(size_t i = 0; text[i] != '\0' && x + 5 < DISPLAY_WIDTH; i++)
++    drawTextAt(0, line, text);
++}
++
++void Ssd1306StatusDisplay::drawTextAt(uint8_t x, uint8_t page, const char* text)
++{
++    if(page >= DISPLAY_PAGES || text == nullptr)
++    {
++        return;
++    }
++
++    uint8_t cursor = x;
++    for(size_t i = 0; text[i] != '\0' && cursor + 5 < DISPLAY_WIDTH; i++)
++    {
++        drawChar(cursor, page, text[i]);
++        cursor += 6;
++    }
++}
++
++void Ssd1306StatusDisplay::drawTextCentered(uint8_t line, const char* text)
++{
++    if(line >= DISPLAY_PAGES || text == nullptr)
++    {
++        return;
++    }
++
++    int width = textWidth(text);
++    uint8_t x = width >= DISPLAY_WIDTH ? 0 : static_cast<uint8_t>((DISPLAY_WIDTH - width) / 2);
++    drawTextAt(x, line, text);
++}
++
++void Ssd1306StatusDisplay::drawBigTextCentered(uint8_t y, const char* text)
++{
++    if(text == nullptr || y >= DISPLAY_PAGES * 8)
++    {
++        return;
++    }
++
++    int width = bigTextWidth(text);
++    uint8_t x = width >= DISPLAY_WIDTH ? 0 : static_cast<uint8_t>((DISPLAY_WIDTH - width) / 2);
++    uint8_t cursor = x;
++    for(size_t i = 0; text[i] != '\0' && cursor + 9 < DISPLAY_WIDTH; i++)
+     {
+-        drawChar(x, line, text[i]);
+-        x += 6;
++        drawBigChar(cursor, y, text[i]);
++        cursor += 12;
++    }
++}
++
++void Ssd1306StatusDisplay::drawBigChar(uint8_t x, uint8_t y, char character)
++{
++    char upper = static_cast<char>(toupper(static_cast<unsigned char>(character)));
++    for(uint8_t column = 0; column < 5; column++)
++    {
++        uint8_t glyph = glyphColumn(upper, column);
++        for(uint8_t row = 0; row < 7; row++)
++        {
++            if((glyph & (1 << row)) == 0)
++            {
++                continue;
++            }
++
++            int px = x + column * 2;
++            int py = y + row * 2;
++            setPixel(px, py);
++            setPixel(px + 1, py);
++            setPixel(px, py + 1);
++            setPixel(px + 1, py + 1);
++        }
++    }
++}
++
++void Ssd1306StatusDisplay::setPixel(int x, int y, bool on)
++{
++    if(x < 0 || y < 0 || x >= DISPLAY_WIDTH || y >= DISPLAY_PAGES * 8)
++    {
++        return;
++    }
++
++    uint16_t offset = (y / 8) * DISPLAY_WIDTH + x;
++    uint8_t mask = 1 << (y & 7);
++    if(on)
++    {
++        _buffer[offset] |= mask;
++    }
++    else
++    {
++        _buffer[offset] &= ~mask;
++    }
++}
++
++void Ssd1306StatusDisplay::drawLine(int x0, int y0, int x1, int y1)
++{
++    int dx = positiveAbs(x1 - x0);
++    int sx = x0 < x1 ? 1 : -1;
++    int dy = -positiveAbs(y1 - y0);
++    int sy = y0 < y1 ? 1 : -1;
++    int err = dx + dy;
++
++    while(true)
++    {
++        setPixel(x0, y0);
++        if(x0 == x1 && y0 == y1)
++        {
++            break;
++        }
++        int e2 = 2 * err;
++        if(e2 >= dy)
++        {
++            err += dy;
++            x0 += sx;
++        }
++        if(e2 <= dx)
++        {
++            err += dx;
++            y0 += sy;
++        }
++    }
++}
++
++void Ssd1306StatusDisplay::drawRect(int x0, int y0, int x1, int y1)
++{
++    drawLine(x0, y0, x1, y0);
++    drawLine(x1, y0, x1, y1);
++    drawLine(x1, y1, x0, y1);
++    drawLine(x0, y1, x0, y0);
++}
++
++void Ssd1306StatusDisplay::fillRect(int x0, int y0, int x1, int y1, bool on)
++{
++    if(x0 > x1)
++    {
++        int temp = x0;
++        x0 = x1;
++        x1 = temp;
++    }
++    if(y0 > y1)
++    {
++        int temp = y0;
++        y0 = y1;
++        y1 = temp;
++    }
++
++    for(int y = y0; y <= y1; y++)
++    {
++        for(int x = x0; x <= x1; x++)
++        {
++            setPixel(x, y, on);
++        }
+     }
+ }
+ 
+@@ -560,6 +808,7 @@ void Ssd1306StatusDisplay::test()
+ 
+     setText(_message, sizeof(_message), "SSD1306 TEST OK");
+     _messageUntil = espMillis() + 5000;
++    _doorbellStarted = 0;
+     _dirty = true;
+     _lastRefresh = 0;
+     update();
+@@ -642,6 +891,9 @@ void Ssd1306StatusDisplay::triggerDoorbell(bool locked)
+     }
+ 
+     setText(_message, sizeof(_message), locked ? "DOORBELL LOCKED" : "DOORBELL OPEN");
+-    _messageUntil = espMillis() + DOORBELL_MESSAGE_MS;
++    _doorbellStarted = espMillis();
++    _doorbellLocked = locked;
++    _messageUntil = _doorbellStarted + DOORBELL_MESSAGE_MS;
+     _dirty = true;
++    _lastRefresh = 0;
+ }

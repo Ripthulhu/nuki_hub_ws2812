@@ -2,6 +2,7 @@
 #include <functional>
 #include "NukiDataTypes.h"
 #include "NukiPublisher.h"
+#include "Gpio.h"
 
 class NukiRetryHandler
 {

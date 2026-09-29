@@ -40,6 +40,18 @@
 //MQTT RELATED
 #define preference_mqtt_log_enabled (char*)"mqttlog"
 #define preference_gpio_configuration (char*)"gpiocfg"
+#define preference_ws2812_gpio (char*)"ws2812gpio"
+#define preference_ws2812_brightness (char*)"ws2812br"
+#define preference_ws2812_effects (char*)"ws2812fx"
+#define preference_ws2812_brightnesses (char*)"ws2812brs"
+#define preference_ssd1306_enabled (char*)"ssd1306ena"
+#define preference_ssd1306_sda (char*)"ssd1306sda"
+#define preference_ssd1306_scl (char*)"ssd1306scl"
+#define preference_ssd1306_address (char*)"ssd1306adr"
+#define preference_ssd1306_second_enabled (char*)"ssd1306e2"
+#define preference_ssd1306_second_sda (char*)"ssd1306sd2"
+#define preference_ssd1306_second_scl (char*)"ssd1306sc2"
+#define preference_ssd1306_second_address (char*)"ssd1306a2"
 
 //TASKS RELATED
 #define preference_task_size_network (char*)"tsksznetw"
@@ -265,7 +277,17 @@ inline void initPreferences(Preferences* preferences)
         preferences->putBool(preference_publish_config, false);
         preferences->putBool(preference_config_from_mqtt, false);
         preferences->putBool(preference_force_hosted_update, false);
+        preferences->putBool(preference_ssd1306_enabled, false);
+        preferences->putBool(preference_ssd1306_second_enabled, false);
 
+        preferences->putInt(preference_ws2812_gpio, -1);
+        preferences->putInt(preference_ws2812_brightness, 32);
+        preferences->putInt(preference_ssd1306_sda, -1);
+        preferences->putInt(preference_ssd1306_scl, -1);
+        preferences->putInt(preference_ssd1306_address, 60);
+        preferences->putInt(preference_ssd1306_second_sda, -1);
+        preferences->putInt(preference_ssd1306_second_scl, -1);
+        preferences->putInt(preference_ssd1306_second_address, 60);
         preferences->putInt(preference_mqtt_broker_port, 1883);
         preferences->putInt(preference_buffer_size, CHAR_BUFFER_SIZE);
         preferences->putInt(preference_task_size_network, NETWORK_TASK_SIZE);
@@ -548,6 +570,8 @@ private:
     {
         preference_started_before, preference_config_version, preference_device_id_lock, preference_device_id_opener, preference_nuki_id_lock, preference_nuki_id_opener,
         preference_mqtt_broker, preference_mqtt_broker_port, preference_mqtt_user, preference_mqtt_password, preference_mqtt_log_enabled, preference_check_updates,
+        preference_ws2812_gpio, preference_ws2812_brightness, preference_ssd1306_enabled, preference_ssd1306_sda, preference_ssd1306_scl, preference_ssd1306_address,
+        preference_ssd1306_second_enabled, preference_ssd1306_second_sda, preference_ssd1306_second_scl, preference_ssd1306_second_address,
         preference_webserver_enabled, preference_lock_enabled, preference_lock_pin_status, preference_mqtt_lock_path, preference_opener_enabled, preference_opener_pin_status,
         preference_opener_continuous_mode, preference_lock_max_keypad_code_count, preference_opener_max_keypad_code_count, preference_update_time, preference_time_server,
         preference_lock_max_timecontrol_entry_count, preference_opener_max_timecontrol_entry_count, preference_enable_bootloop_reset,
@@ -594,12 +618,12 @@ private:
         preference_debug_connect, preference_debug_communication, preference_debug_readable_data, preference_debug_hex_data, preference_debug_command,
         preference_lock_force_id, preference_lock_force_doorsensor, preference_lock_force_keypad, preference_opener_force_id, preference_opener_force_keypad, preference_mqtt_ssl_enabled,
         preference_hybrid_reboot_on_disconnect, preference_lock_gemini_enabled, preference_enable_debug_mode, preference_cred_duo_enabled, preference_cred_duo_approval,
-        preference_publish_config, preference_config_from_mqtt, preference_force_hosted_update
+        preference_publish_config, preference_config_from_mqtt, preference_force_hosted_update, preference_ssd1306_enabled, preference_ssd1306_second_enabled
     };
     std::vector<char*> _bytePrefs =
     {
         preference_acl, preference_conf_lock_basic_acl, preference_conf_lock_advanced_acl, preference_conf_opener_basic_acl,
-        preference_conf_opener_advanced_acl, preference_gpio_configuration
+        preference_conf_opener_advanced_acl, preference_gpio_configuration, preference_ws2812_effects, preference_ws2812_brightnesses
     };
     std::vector<char*> _intPrefs =
     {
@@ -609,6 +633,8 @@ private:
         preference_rssi_publish_interval, preference_network_timeout, preference_restart_ble_beacon_lost, preference_query_interval_lockstate,
         preference_query_interval_configuration, preference_query_interval_battery, preference_query_interval_keypad, preference_command_nr_of_retries,
         preference_task_size_network, preference_task_size_nuki, preference_authlog_max_entries, preference_keypad_max_entries, preference_timecontrol_max_entries,
+        preference_ws2812_gpio, preference_ws2812_brightness, preference_ssd1306_sda, preference_ssd1306_scl, preference_ssd1306_address,
+        preference_ssd1306_second_sda, preference_ssd1306_second_scl, preference_ssd1306_second_address,
         preference_ble_tx_power, preference_network_custom_mdc, preference_network_custom_clk, preference_network_custom_phy, preference_network_custom_addr,
         preference_network_custom_irq, preference_network_custom_rst, preference_network_custom_cs, preference_network_custom_sck, preference_network_custom_miso,
         preference_network_custom_mosi, preference_network_custom_pwr, preference_network_custom_mdio, preference_http_auth_type,

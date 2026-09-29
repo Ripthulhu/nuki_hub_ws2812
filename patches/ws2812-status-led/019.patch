@@ -1,0 +1,344 @@
+diff --git a/src/Ssd1306StatusDisplay.h b/src/Ssd1306StatusDisplay.h
+index 8fc6a19..ea1d8fc 100644
+--- a/src/Ssd1306StatusDisplay.h
++++ b/src/Ssd1306StatusDisplay.h
+@@ -50,7 +50,8 @@ private:
+     void clearSlot(DisplaySlot& slot);
+     void renderSlot(const DisplaySlot& slot, int64_t now);
+     bool stackedDisplaysReady() const;
+-    void renderStackedAnimation(const DisplaySlot& slot, int64_t now);
++    void renderStackedScene(const DisplaySlot& slot, int64_t now);
++    void drawStackedStatusView(const DisplaySlot& slot, int64_t now);
+     void renderStatusView(const DisplaySlot& slot, const char* title, const char* status, int64_t now);
+     void drawStatusBackdrop(const DisplaySlot& slot, const char* status, int64_t now);
+     void drawStatusAccent(const DisplaySlot& slot, const char* status, int statusX, int statusY, int statusWidth, int64_t now);
+@@ -68,6 +69,7 @@ private:
+     void drawLockMechanism3d(const DisplaySlot& slot, uint16_t phase, int openProgress, int strength);
+     void drawDoorway3d(const DisplaySlot& slot, uint16_t phase, int openProgress, int strength);
+     void drawRing3d(const DisplaySlot& slot, uint16_t phase, int scale, int strength);
++    void drawStatusCore3d(const DisplaySlot& slot, uint16_t phase, int strength);
+     void drawBurnInMarkers(const DisplaySlot& slot, int64_t now);
+     void clearTextScan(int x, int y, int width, int height, uint8_t frame);
+     void drawVirtualTextAt(int x, int y, const char* text);
+diff --git a/src/Ssd1306StatusDisplay.cpp b/src/Ssd1306StatusDisplay.cpp
+index 7fb284f..c1ecf8d 100644
+--- a/src/Ssd1306StatusDisplay.cpp
++++ b/src/Ssd1306StatusDisplay.cpp
+@@ -768,10 +768,9 @@ void Ssd1306StatusDisplay::renderSlot(const DisplaySlot& slot, int64_t now)
+ {
+     clearBuffer();
+ 
+-    if(stackedDisplaysReady()
+-        && (_doorbellStarted > 0 || animationActive(_lockAnimationStarted, now) || animationActive(_openerAnimationStarted, now)))
++    if(stackedDisplaysReady())
+     {
+-        renderStackedAnimation(slot, now);
++        renderStackedScene(slot, now);
+         return;
+     }
+ 
+@@ -816,7 +815,7 @@ bool Ssd1306StatusDisplay::stackedDisplaysReady() const
+     return _slots[0].initialized && _slots[1].initialized;
+ }
+ 
+-void Ssd1306StatusDisplay::renderStackedAnimation(const DisplaySlot& slot, int64_t now)
++void Ssd1306StatusDisplay::renderStackedScene(const DisplaySlot& slot, int64_t now)
+ {
+     _canvasYOffset = slot.index * DISPLAY_HEIGHT;
+     _canvasHeight = STACKED_DISPLAY_HEIGHT;
+@@ -825,18 +824,160 @@ void Ssd1306StatusDisplay::renderStackedAnimation(const DisplaySlot& slot, int64
+     {
+         drawStackedDoorbellAnimation(slot, now);
+     }
+-    else
++    else if(animationActive(_lockAnimationStarted, now) || animationActive(_openerAnimationStarted, now))
+     {
+         bool lockActive = animationActive(_lockAnimationStarted, now);
+         bool openerActive = animationActive(_openerAnimationStarted, now);
+         bool lockEvent = lockActive && (!openerActive || _lockAnimationStarted >= _openerAnimationStarted);
+         drawStackedStatusChangeAnimation(slot, lockEvent, now);
+     }
++    else
++    {
++        drawStackedStatusView(slot, now);
++    }
+ 
+     _canvasYOffset = 0;
+     _canvasHeight = DISPLAY_HEIGHT;
+ }
+ 
++void Ssd1306StatusDisplay::drawStackedStatusView(const DisplaySlot& slot, int64_t now)
++{
++    char lockStatus[12];
++    char openerStatus[12];
++    compactStatusLabel(_hasLockStatus ? _lockStatus : nullptr, "UNKNOWN", lockStatus, sizeof(lockStatus));
++    compactStatusLabel(_hasOpenerStatus ? _openerStatus : nullptr, "UNKNOWN", openerStatus, sizeof(openerStatus));
++
++    StatusScene lockScene = statusSceneFor(lockStatus);
++    StatusScene openerScene = statusSceneFor(openerStatus);
++    uint16_t frame = static_cast<uint16_t>(now / DISPLAY_FRAME_INTERVAL);
++    bool focusLock = ((now / 9000) & 1) == 0;
++    int focusPosition = static_cast<int>(now % 9000);
++    bool focusHandoff = focusPosition < 700 || focusPosition > 8300;
++    int quietPulse = positiveAbs(sineWave(frame, 256, 16));
++    int sceneStrength = 50 + quietPulse;
++
++    drawPerspectivePortal(64, 32, frame / 2, 6, focusLock ? 2 : -2, 34 + quietPulse);
++
++    if(focusHandoff)
++    {
++        drawStatusCore3d(slot, frame, 58 + quietPulse);
++    }
++    else if(focusLock)
++    {
++        if(lockScene == StatusScene::Locked || lockScene == StatusScene::Unlocked
++            || lockScene == StatusScene::Locking || lockScene == StatusScene::Unlocking)
++        {
++            int movement = 50 + sineWave(frame, 224, 46);
++            int openProgress = lockScene == StatusScene::Unlocked ? 100 : 0;
++            if(lockScene == StatusScene::Unlocking)
++            {
++                openProgress = movement;
++            }
++            else if(lockScene == StatusScene::Locking)
++            {
++                openProgress = 100 - movement;
++            }
++            drawLockMechanism3d(slot, frame, openProgress, sceneStrength);
++        }
++        else
++        {
++            drawStatusCore3d(slot, frame, statusLooksAlert(lockStatus) ? 85 : sceneStrength);
++        }
++    }
++    else
++    {
++        if(openerScene == StatusScene::Unlatch || openerScene == StatusScene::Opening || openerScene == StatusScene::Open)
++        {
++            int movement = 52 + sineWave(frame, 192, 46);
++            int openProgress = openerScene == StatusScene::Open ? 100 : movement;
++            if(openerScene == StatusScene::Unlatch)
++            {
++                openProgress = 76 + positiveAbs(sineWave(frame, 160, 22));
++            }
++            drawDoorway3d(slot, frame, openProgress, sceneStrength + 8);
++        }
++        else if(openerScene == StatusScene::RtoActive || openerScene == StatusScene::CmActive)
++        {
++            int scale = 82 + positiveAbs(sineWave(frame * 2, 144, 18));
++            drawRing3d(slot, frame, scale, sceneStrength + 15);
++        }
++        else if(openerScene == StatusScene::Locked || openerScene == StatusScene::Unlocked
++            || openerScene == StatusScene::Locking || openerScene == StatusScene::Unlocking)
++        {
++            int openProgress = openerScene == StatusScene::Unlocked || openerScene == StatusScene::Unlocking ? 100 : 0;
++            drawLockMechanism3d(slot, frame, openProgress, sceneStrength);
++        }
++        else
++        {
++            drawStatusCore3d(slot, frame, statusLooksAlert(openerStatus) ? 85 : sceneStrength);
++        }
++    }
++
++    int bridge = 8 + quietPulse / 2;
++    drawLine(3, 28, 50 - bridge, 31);
++    drawLine(78 + bridge, 32, 124, 35);
++    drawLine(3, 35, 50 - bridge, 32);
++    drawLine(78 + bridge, 31, 124, 28);
++
++    int lockWidth = bigTextWidth(lockStatus);
++    int openerWidth = bigTextWidth(openerStatus);
++    int lockRoom = clampValue((DISPLAY_WIDTH - lockWidth) / 2 - 1, 1, 4);
++    int openerRoom = clampValue((DISPLAY_WIDTH - openerWidth) / 2 - 1, 1, 4);
++    int lockX = (DISPLAY_WIDTH - lockWidth) / 2
++        + triangleWave(frame, 360, lockRoom) + burnInOffsetX(now, 0);
++    int openerX = (DISPLAY_WIDTH - openerWidth) / 2
++        + triangleWave(frame + 137, 420, openerRoom) + burnInOffsetX(now, 1);
++    int lockY = 11 + triangleWave(frame, 320, 1) + burnInOffsetY(now, 0);
++    int openerY = 40 + triangleWave(frame + 91, 352, 1) + burnInOffsetY(now, 1);
++    if(lockWidth < DISPLAY_WIDTH)
++    {
++        lockX = clampValue(lockX, 0, DISPLAY_WIDTH - lockWidth);
++    }
++    if(openerWidth < DISPLAY_WIDTH)
++    {
++        openerX = clampValue(openerX, 0, DISPLAY_WIDTH - openerWidth);
++    }
++
++    int lockLeft = clampValue(lockX - 5, 4, DISPLAY_WIDTH / 2 - 7);
++    int lockRight = clampValue(lockX + lockWidth + 5, DISPLAY_WIDTH / 2 + 7, DISPLAY_WIDTH - 5);
++    int openerLeft = clampValue(openerX - 5, 4, DISPLAY_WIDTH / 2 - 7);
++    int openerRight = clampValue(openerX + openerWidth + 5, DISPLAY_WIDTH / 2 + 7, DISPLAY_WIDTH - 5);
++    drawLine(4, 8, lockLeft, 8);
++    drawLine(lockRight, 8, DISPLAY_WIDTH - 5, 8);
++    drawLine(4, 27, lockLeft, 27);
++    drawLine(lockRight, 27, DISPLAY_WIDTH - 5, 27);
++    drawLine(4, 36, openerLeft, 36);
++    drawLine(openerRight, 36, DISPLAY_WIDTH - 5, 36);
++    drawLine(4, 55, openerLeft, 55);
++    drawLine(openerRight, 55, DISPLAY_WIDTH - 5, 55);
++    drawLine(3, 8, 3, 27);
++    drawLine(DISPLAY_WIDTH - 4, 8, DISPLAY_WIDTH - 4, 27);
++    drawLine(3, 36, 3, 55);
++    drawLine(DISPLAY_WIDTH - 4, 36, DISPLAY_WIDTH - 4, 55);
++
++    fillRect(0, 0, DISPLAY_WIDTH - 1, 7, false);
++    fillRect(lockX - 3, lockY - 2, lockX + lockWidth + 3, lockY + 15, false);
++    fillRect(openerX - 3, openerY - 2, openerX + openerWidth + 3, openerY + 15, false);
++    fillRect(0, 57, DISPLAY_WIDTH - 1, 63, false);
++
++    drawVirtualTextCentered(0, "NUKI LOCK", sineWave(frame, 384, 1));
++    drawBigTextAt(lockX, lockY, lockStatus);
++    drawBigTextAt(openerX, openerY, openerStatus);
++    drawVirtualTextCentered(57, "NUKI OPENER", sineWave(frame + 113, 448, 1));
++    clearTextScan(lockX, lockY, lockWidth, 14, static_cast<uint8_t>(frame));
++    clearTextScan(openerX, openerY, openerWidth, 14, static_cast<uint8_t>(frame + 37));
++
++    bool connectivityBlink = ((now / 1000) & 1) == 0;
++    if(_networkConnected || connectivityBlink)
++    {
++        drawLine(3, 62, _networkConnected ? 9 : 6, 62);
++    }
++    if(_mqttConnected || connectivityBlink)
++    {
++        drawLine(_mqttConnected ? 118 : 121, 62, 124, 62);
++    }
++}
++
+ void Ssd1306StatusDisplay::renderStatusView(const DisplaySlot& slot, const char* title, const char* status, int64_t now)
+ {
+     int statusWidth = bigTextWidth(status);
+@@ -1453,6 +1594,133 @@ void Ssd1306StatusDisplay::drawRing3d(const DisplaySlot& slot, uint16_t phase, i
+         dither, static_cast<uint8_t>(phase));
+ }
+ 
++void Ssd1306StatusDisplay::drawStatusCore3d(const DisplaySlot& slot, uint16_t phase, int strength)
++{
++    strength = clampValue(strength, 0, 100);
++    bool stackedCanvas = _canvasHeight > DISPLAY_HEIGHT;
++    int sceneIndex = stackedCanvas ? 0 : slot.index;
++    int centerY = stackedCanvas ? STACKED_DISPLAY_HEIGHT / 2 : 18;
++    int angleX = static_cast<int>(phase / 3) + 5;
++    int angleY = static_cast<int>(phase / 2) + sceneIndex * 7;
++    int angleZ = static_cast<int>(phase / 5);
++    int focalLength = 72 + (strength * 20) / 100;
++    if(stackedCanvas)
++    {
++        focalLength = (focalLength * 145) / 100;
++    }
++    constexpr int cameraDistance = 84;
++
++    static const Point3d OCTAHEDRON[6] =
++    {
++        {18, 0, 0}, {-18, 0, 0}, {0, 18, 0},
++        {0, -18, 0}, {0, 0, 18}, {0, 0, -18}
++    };
++    static const uint8_t OCTAHEDRON_EDGES[12][2] =
++    {
++        {2, 0}, {2, 1}, {2, 4}, {2, 5},
++        {3, 0}, {3, 1}, {3, 4}, {3, 5},
++        {0, 4}, {4, 1}, {1, 5}, {5, 0}
++    };
++    static const uint8_t OCTAHEDRON_FACES[8][3] =
++    {
++        {2, 0, 4}, {2, 4, 1}, {2, 1, 5}, {2, 5, 0},
++        {3, 4, 0}, {3, 1, 4}, {3, 5, 1}, {3, 0, 5}
++    };
++
++    ProjectedPoint3d shell[6];
++    for(uint8_t vertex = 0; vertex < 6; vertex++)
++    {
++        shell[vertex] = projectPoint3d(OCTAHEDRON[vertex], angleX, angleY, angleZ,
++            64, centerY, focalLength, cameraDistance);
++    }
++
++    int nearestFace = 0;
++    int nearestDepth = 32767;
++    for(uint8_t face = 0; face < 8; face++)
++    {
++        int depth = shell[OCTAHEDRON_FACES[face][0]].depth
++            + shell[OCTAHEDRON_FACES[face][1]].depth
++            + shell[OCTAHEDRON_FACES[face][2]].depth;
++        if(depth < nearestDepth)
++        {
++            nearestDepth = depth;
++            nearestFace = face;
++        }
++    }
++    const uint8_t* face = OCTAHEDRON_FACES[nearestFace];
++    uint8_t shellDither = static_cast<uint8_t>(1 + (strength * 3) / 100);
++    fillDitheredTriangle(shell[face[0]].x, shell[face[0]].y, shell[face[1]].x, shell[face[1]].y,
++        shell[face[2]].x, shell[face[2]].y, shellDither, static_cast<uint8_t>(phase));
++    for(const auto& edge : OCTAHEDRON_EDGES)
++    {
++        drawLine(shell[edge[0]].x, shell[edge[0]].y, shell[edge[1]].x, shell[edge[1]].y);
++    }
++
++    static const int8_t CUBE_SIGNS[8][3] =
++    {
++        {-1, -1, -1}, {1, -1, -1}, {1, 1, -1}, {-1, 1, -1},
++        {-1, -1, 1}, {1, -1, 1}, {1, 1, 1}, {-1, 1, 1}
++    };
++    static const uint8_t CUBE_EDGES[12][2] =
++    {
++        {0, 1}, {1, 2}, {2, 3}, {3, 0},
++        {4, 5}, {5, 6}, {6, 7}, {7, 4},
++        {0, 4}, {1, 5}, {2, 6}, {3, 7}
++    };
++    ProjectedPoint3d cube[8];
++    for(uint8_t vertex = 0; vertex < 8; vertex++)
++    {
++        Point3d point =
++        {
++            static_cast<int16_t>(CUBE_SIGNS[vertex][0] * 7),
++            static_cast<int16_t>(CUBE_SIGNS[vertex][1] * 7),
++            static_cast<int16_t>(CUBE_SIGNS[vertex][2] * 7)
++        };
++        cube[vertex] = projectPoint3d(point, angleX + 7, angleY - 5, angleZ + 9,
++            64, centerY, focalLength, cameraDistance);
++    }
++    for(const auto& edge : CUBE_EDGES)
++    {
++        drawLine(cube[edge[0]].x, cube[edge[0]].y, cube[edge[1]].x, cube[edge[1]].y);
++    }
++
++    constexpr uint8_t ORBIT_SEGMENTS = 12;
++    uint8_t orbitCount = strength > 70 ? 3 : 2;
++    for(uint8_t orbit = 0; orbit < orbitCount; orbit++)
++    {
++        ProjectedPoint3d ring[ORBIT_SEGMENTS];
++        for(uint8_t segment = 0; segment < ORBIT_SEGMENTS; segment++)
++        {
++            int angle = (segment * 64) / ORBIT_SEGMENTS;
++            int horizontal = (lutCos(angle) * 23) / 127;
++            int vertical = (lutSin(angle) * 23) / 127;
++            Point3d point = {};
++            if(orbit == 0)
++            {
++                point.x = static_cast<int16_t>(horizontal);
++                point.y = static_cast<int16_t>(vertical);
++            }
++            else if(orbit == 1)
++            {
++                point.x = static_cast<int16_t>(horizontal);
++                point.z = static_cast<int16_t>(vertical);
++            }
++            else
++            {
++                point.y = static_cast<int16_t>(horizontal);
++                point.z = static_cast<int16_t>(vertical);
++            }
++            ring[segment] = projectPoint3d(point, angleX, angleY, angleZ,
++                64, centerY, focalLength, cameraDistance);
++        }
++        for(uint8_t segment = 0; segment < ORBIT_SEGMENTS; segment++)
++        {
++            uint8_t next = static_cast<uint8_t>((segment + 1) % ORBIT_SEGMENTS);
++            drawLine(ring[segment].x, ring[segment].y, ring[next].x, ring[next].y);
++        }
++    }
++}
++
+ void Ssd1306StatusDisplay::drawTransitionSequence(const DisplaySlot& slot, const char* previousStatus, const char* currentStatus, int progress, int64_t now)
+ {
+     uint16_t frame = static_cast<uint16_t>((now / DISPLAY_FRAME_INTERVAL) + slot.index * 23);

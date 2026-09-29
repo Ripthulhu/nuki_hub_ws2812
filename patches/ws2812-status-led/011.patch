@@ -1,0 +1,418 @@
+diff --git a/src/Ssd1306StatusDisplay.h b/src/Ssd1306StatusDisplay.h
+index 33535a4..a44e1d2 100644
+--- a/src/Ssd1306StatusDisplay.h
++++ b/src/Ssd1306StatusDisplay.h
+@@ -51,15 +51,12 @@ private:
+     void renderSlot(const DisplaySlot& slot, int64_t now);
+     void renderStatusView(const DisplaySlot& slot, const char* title, const char* status, int64_t now);
+     void drawStatusBackdrop(const DisplaySlot& slot, const char* status, int64_t now, bool transition);
+-    void drawStatusHeaderGlyph(const DisplaySlot& slot, const char* status, int64_t now);
+-    void drawStatusSideMotif(const DisplaySlot& slot, const char* status, int64_t now);
+     void drawStatusChangeAnimation(const DisplaySlot& slot, const char* title, const char* previousStatus, const char* currentStatus, int64_t now);
+     void flushSlot(const DisplaySlot& slot);
+     void clearBuffer();
+     void drawDoorbellAnimation(const DisplaySlot& slot, int64_t now);
+     void drawBurnInMarkers(const DisplaySlot& slot, int64_t now);
+-    void drawTinyLockIcon(int x, int y, const char* status, uint8_t frame);
+-    void drawTinyBellIcon(int x, int y, uint8_t frame);
++    void clearTextScan(int x, int y, int width, int height, uint8_t frame);
+     void drawText(uint8_t line, const char* text);
+     void drawTextAt(uint8_t x, uint8_t page, const char* text);
+     void drawTextCentered(uint8_t line, const char* text, int8_t xOffset = 0);
+diff --git a/src/Ssd1306StatusDisplay.cpp b/src/Ssd1306StatusDisplay.cpp
+index 5cb9dfe..c70e5ed 100644
+--- a/src/Ssd1306StatusDisplay.cpp
++++ b/src/Ssd1306StatusDisplay.cpp
+@@ -15,7 +15,8 @@ namespace
+ {
+ constexpr int DEFAULT_ADDRESS = 0x3c;
+ constexpr int SECOND_DEFAULT_ADDRESS = 0x3c;
+-constexpr int64_t DISPLAY_FRAME_INTERVAL = 33;
++constexpr int64_t DISPLAY_FRAME_INTERVAL = 16;
++constexpr uint32_t I2C_CLOCK_HZ = 1000000;
+ constexpr int64_t DOORBELL_MESSAGE_MS = 10000;
+ constexpr int64_t STATUS_CHANGE_ANIMATION_MS = 2000;
+ constexpr int64_t CONFIGURE_RETRY_INTERVAL = 5000;
+@@ -23,7 +24,7 @@ constexpr uint8_t DISPLAY_WIDTH = 128;
+ constexpr uint8_t DISPLAY_PAGES = 4;
+ constexpr uint8_t DISPLAY_HEIGHT = DISPLAY_PAGES * 8;
+ constexpr uint16_t DISPLAY_BUFFER_SIZE = DISPLAY_WIDTH * DISPLAY_PAGES;
+-constexpr uint8_t I2C_DATA_CHUNK = 32;
++constexpr uint8_t I2C_DATA_CHUNK = 64;
+ 
+ const char GLYPHS[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:-./!?_";
+ 
+@@ -240,6 +241,37 @@ int clampValue(int value, int minimum, int maximum)
+     return value;
+ }
+ 
++int triangleWave(int frame, int period, int amplitude)
++{
++    if(period <= 1 || amplitude <= 0)
++    {
++        return 0;
++    }
++
++    int phase = frame % period;
++    if(phase < 0)
++    {
++        phase += period;
++    }
++    int half = period / 2;
++    int value = phase < half ? phase : period - phase;
++    return (value * amplitude * 2) / half - amplitude;
++}
++
++int animatedTextOffsetX(int64_t now, uint8_t slot, int width)
++{
++    int room = (DISPLAY_WIDTH - width) / 2;
++    int range = clampValue(room - 1, 1, 6);
++    int frame = static_cast<int>(now / DISPLAY_FRAME_INTERVAL) + slot * 23;
++    return triangleWave(frame, 96, range);
++}
++
++int animatedTextOffsetY(int64_t now, uint8_t slot)
++{
++    int frame = static_cast<int>(now / DISPLAY_FRAME_INTERVAL) + slot * 17;
++    return triangleWave(frame, 80, 1);
++}
++
+ int8_t burnInOffsetX(int64_t now, uint8_t slot)
+ {
+     static const int8_t offsets[] = {-2, -1, 0, 1, 2, 1, 0, -1};
+@@ -269,16 +301,6 @@ bool labelContains(const char* label, const char* value)
+     return label != nullptr && strstr(label, value) != nullptr;
+ }
+ 
+-bool statusLooksLocked(const char* status)
+-{
+-    return labelEquals(status, "LOCKED");
+-}
+-
+-bool statusLooksUnlocked(const char* status)
+-{
+-    return labelEquals(status, "UNLOCKED") || labelEquals(status, "UNLATCH") || labelEquals(status, "OPEN");
+-}
+-
+ bool statusLooksBusy(const char* status)
+ {
+     return labelContains(status, "ING") || labelContains(status, "ACTIVE");
+@@ -408,7 +430,7 @@ bool Ssd1306StatusDisplay::configureSlot(DisplaySlot& slot)
+             slot.activeAddress = -1;
+             return false;
+         }
+-        wire.setClock(400000);
++        wire.setClock(I2C_CLOCK_HZ);
+     }
+ 
+     wire.beginTransmission(slot.address);
+@@ -590,160 +612,55 @@ void Ssd1306StatusDisplay::renderSlot(const DisplaySlot& slot, int64_t now)
+ 
+ void Ssd1306StatusDisplay::renderStatusView(const DisplaySlot& slot, const char* title, const char* status, int64_t now)
+ {
+-    int8_t offsetX = burnInOffsetX(now, slot.index);
+-    int8_t offsetY = burnInOffsetY(now, slot.index);
++    int statusWidth = bigTextWidth(status);
++    int statusX = (DISPLAY_WIDTH - statusWidth) / 2 + animatedTextOffsetX(now, slot.index, statusWidth) + burnInOffsetX(now, slot.index);
++    int statusY = 12 + animatedTextOffsetY(now, slot.index) + burnInOffsetY(now, slot.index);
++    int titleOffset = triangleWave(static_cast<int>(now / DISPLAY_FRAME_INTERVAL) + slot.index * 29, 112, 3);
++    uint8_t frame = static_cast<uint8_t>((now / DISPLAY_FRAME_INTERVAL) + slot.index * 17);
++
++    if(statusWidth < DISPLAY_WIDTH)
++    {
++        statusX = clampValue(statusX, 0, DISPLAY_WIDTH - statusWidth);
++    }
+ 
+     drawStatusBackdrop(slot, status, now, false);
+     fillRect(0, 10, DISPLAY_WIDTH - 1, 27, false);
+-    drawStatusSideMotif(slot, status, now);
+-    drawStatusHeaderGlyph(slot, status, now);
+-    drawTextCentered(0, title, static_cast<int8_t>(offsetX / 2));
+-    drawBigTextCentered(static_cast<uint8_t>(12 + offsetY), status, offsetX);
++    drawTextCentered(0, title, static_cast<int8_t>(titleOffset));
++    drawBigTextAt(statusX, statusY, status);
++    clearTextScan(statusX, statusY, statusWidth, 14, frame);
+     drawBurnInMarkers(slot, now);
+ }
+ 
+ void Ssd1306StatusDisplay::drawStatusBackdrop(const DisplaySlot& slot, const char* status, int64_t now, bool transition)
+ {
+-    uint8_t frame = static_cast<uint8_t>(((now / DISPLAY_FRAME_INTERVAL) + slot.index * 19) % DISPLAY_WIDTH);
+-    bool locked = statusLooksLocked(status);
+-    bool unlocked = statusLooksUnlocked(status);
++    uint8_t frame = static_cast<uint8_t>(((now / DISPLAY_FRAME_INTERVAL) + slot.index * 19) % 192);
+     bool busy = statusLooksBusy(status);
+     bool alert = statusLooksAlert(status);
+-    int pulse = static_cast<int>((frame / 4) % 8);
+-    if(pulse > 4)
+-    {
+-        pulse = 8 - pulse;
+-    }
+-
+-    int corner = 7 + pulse + (transition ? 3 : 0);
+-    if(alert && ((frame / 5) % 2) == 0)
+-    {
+-        corner += 5;
+-    }
+-
+-    drawLine(0, 8, corner, 8);
+-    drawLine(0, 8, 0, 12 + pulse / 2);
+-    drawLine(DISPLAY_WIDTH - 1 - corner, 8, DISPLAY_WIDTH - 1, 8);
+-    drawLine(DISPLAY_WIDTH - 1, 8, DISPLAY_WIDTH - 1, 12 + pulse / 2);
+-    drawLine(0, 27, corner, 27);
+-    drawLine(0, 27, 0, 31 - pulse / 2);
+-    drawLine(DISPLAY_WIDTH - 1 - corner, 27, DISPLAY_WIDTH - 1, 27);
+-    drawLine(DISPLAY_WIDTH - 1, 27, DISPLAY_WIDTH - 1, 31 - pulse / 2);
+-
+-    int speed = busy || transition ? 3 : 2;
+-    for(uint8_t i = 0; i < 4; i++)
+-    {
+-        int x = static_cast<int>((frame * speed + i * 34) % (DISPLAY_WIDTH + 18)) - 9;
+-        drawLine(x, 9, x + 8 + (busy ? 4 : 0), 9);
+-        if(unlocked)
+-        {
+-            setPixel(x + 11, 8);
+-            setPixel(x + 13, 10);
+-        }
+-        if(locked)
+-        {
+-            fillRect(x + 3, 29, x + 4, 30, true);
+-        }
+-    }
+-
+-    for(uint8_t i = 0; i < 5; i++)
+-    {
+-        int x = DISPLAY_WIDTH - 1 - static_cast<int>((frame * (busy ? 4 : 2) + i * 28) % (DISPLAY_WIDTH + 16));
+-        drawLine(x - 6, 28, x, 28);
+-        if(busy)
+-        {
+-            drawLine(x - 4, 30, x, 28);
+-        }
+-    }
+-
+-    if(alert)
+-    {
+-        int shake = ((frame / 3) % 3) - 1;
+-        drawLine(5 + shake, 13, 11 + shake, 19);
+-        drawLine(11 + shake, 13, 5 + shake, 19);
+-        drawLine(DISPLAY_WIDTH - 12 - shake, 13, DISPLAY_WIDTH - 6 - shake, 19);
+-        drawLine(DISPLAY_WIDTH - 6 - shake, 13, DISPLAY_WIDTH - 12 - shake, 19);
+-    }
+-    else if(unlocked)
+-    {
+-        int door = 114 + static_cast<int>((frame / 6) % 4);
+-        drawLine(116, 13, door, 16);
+-        drawLine(116, 24, door, 21);
+-        drawLine(116, 13, 116, 24);
+-        setPixel(door - 1, 18);
+-    }
+-}
+-
+-void Ssd1306StatusDisplay::drawStatusHeaderGlyph(const DisplaySlot& slot, const char* status, int64_t now)
+-{
+-    uint8_t frame = static_cast<uint8_t>(((now / DISPLAY_FRAME_INTERVAL) + slot.index * 23) % 96);
+-    if(slot.index == 0)
+-    {
+-        drawTinyLockIcon(2, 0, status, frame);
+-        drawTinyLockIcon(DISPLAY_WIDTH - 14, 0, status, static_cast<uint8_t>(frame + 17));
+-        return;
+-    }
++    int speed = busy || transition ? 5 : 3;
++    int sweep = static_cast<int>((frame * speed) % (DISPLAY_WIDTH + 36)) - 18;
++    int breathe = triangleWave(frame, 96, transition ? 5 : 3);
++    int inset = 3 + positiveAbs(breathe);
+ 
+-    drawTinyBellIcon(2, 0, frame);
+-    drawTinyBellIcon(DISPLAY_WIDTH - 14, 0, static_cast<uint8_t>(frame + 17));
+-}
++    drawLine(inset, 8, DISPLAY_WIDTH - 1 - inset, 8);
++    drawLine(inset, 28, DISPLAY_WIDTH - 1 - inset, 28);
++    drawLine(inset, 8, inset, 11);
++    drawLine(DISPLAY_WIDTH - 1 - inset, 8, DISPLAY_WIDTH - 1 - inset, 11);
++    drawLine(inset, 25, inset, 28);
++    drawLine(DISPLAY_WIDTH - 1 - inset, 25, DISPLAY_WIDTH - 1 - inset, 28);
+ 
+-void Ssd1306StatusDisplay::drawStatusSideMotif(const DisplaySlot& slot, const char* status, int64_t now)
+-{
+-    if(bigTextWidth(status) > 100)
++    drawLine(sweep, 9, sweep + 18, 9);
++    drawLine(DISPLAY_WIDTH - sweep - 18, 29, DISPLAY_WIDTH - sweep, 29);
++    if(busy || transition)
+     {
+-        return;
+-    }
+-
+-    uint8_t frame = static_cast<uint8_t>(((now / DISPLAY_FRAME_INTERVAL) + slot.index * 11) % 96);
+-    bool locked = statusLooksLocked(status);
+-    bool unlocked = statusLooksUnlocked(status);
+-    bool busy = statusLooksBusy(status);
+-    bool alert = statusLooksAlert(status);
+-    int pulse = static_cast<int>((frame / 5) % 6);
+-    if(pulse > 3)
+-    {
+-        pulse = 6 - pulse;
++        drawLine(sweep - 9, 30, sweep + 5, 30);
++        drawLine(DISPLAY_WIDTH - sweep - 5, 6, DISPLAY_WIDTH - sweep + 9, 6);
+     }
+ 
+     if(alert)
+     {
+-        int shake = static_cast<int>((frame / 3) % 3) - 1;
+-        drawLine(4 + shake, 14, 13 + shake, 23);
+-        drawLine(13 + shake, 14, 4 + shake, 23);
+-        drawLine(114 - shake, 14, 123 - shake, 23);
+-        drawLine(123 - shake, 14, 114 - shake, 23);
+-        return;
+-    }
+-
+-    if(unlocked)
+-    {
+-        int door = 116 + pulse;
+-        drawLine(116, 13, door, 16);
+-        drawLine(116, 24, door, 21);
+-        drawLine(116, 13, 116, 24);
+-        setPixel(door - 1, 18);
+-        setPixel(8 + pulse, 16);
+-        setPixel(5 + pulse, 21);
+-        return;
+-    }
+-
+-    if(locked)
+-    {
+-        fillRect(4, 16, 12, 21, true);
+-        fillRect(116, 16, 124, 21, true);
+-        fillRect(6 + pulse, 18, 10 + pulse, 19, false);
+-        fillRect(118 - pulse, 18, 122 - pulse, 19, false);
+-        return;
+-    }
+-
+-    if(busy)
+-    {
+-        int x = 4 + pulse;
+-        drawLine(x, 14, x + 7, 18);
+-        drawLine(x + 7, 18, x, 22);
+-        drawLine(DISPLAY_WIDTH - x, 14, DISPLAY_WIDTH - x - 7, 18);
+-        drawLine(DISPLAY_WIDTH - x - 7, 18, DISPLAY_WIDTH - x, 22);
++        int shake = triangleWave(frame, 12, 2);
++        drawLine(1 + shake, 6, 14 + shake, 6);
++        drawLine(113 - shake, 30, 126 - shake, 30);
+     }
+ }
+ 
+@@ -758,20 +675,22 @@ void Ssd1306StatusDisplay::drawStatusChangeAnimation(const DisplaySlot& slot, co
+     int currentWidth = bigTextWidth(currentStatus);
+     int previousX = (DISPLAY_WIDTH - previousWidth) / 2 - (progress * (DISPLAY_WIDTH + previousWidth)) / 70;
+     int currentX = (DISPLAY_WIDTH - currentWidth) / 2 + ((100 - progress) * (DISPLAY_WIDTH + currentWidth)) / 70;
++    uint8_t frame = static_cast<uint8_t>((now / DISPLAY_FRAME_INTERVAL) + slot.index * 17);
++    int titleOffset = triangleWave(frame, 96, 2);
+ 
+     drawStatusBackdrop(slot, currentStatus, now, true);
+     fillRect(0, 10, DISPLAY_WIDTH - 1, 27, false);
+-    drawStatusSideMotif(slot, currentStatus, now);
+-    drawStatusHeaderGlyph(slot, currentStatus, now);
+-    drawTextCentered(0, title);
++    drawTextCentered(0, title, static_cast<int8_t>(titleOffset));
+ 
+     if(progress < 62)
+     {
+         drawBigTextAt(previousX, 12 + (pulse % 3) - 1, previousStatus);
++        clearTextScan(previousX, 12 + (pulse % 3) - 1, previousWidth, 14, frame);
+     }
+     if(progress > 24)
+     {
+         drawBigTextAt(currentX, 12 - (pulse % 3) + 1, currentStatus);
++        clearTextScan(currentX, 12 - (pulse % 3) + 1, currentWidth, 14, static_cast<uint8_t>(frame + 29));
+     }
+ 
+     drawLine(sweep - 22, 9, sweep - 4, 27);
+@@ -859,10 +778,15 @@ void Ssd1306StatusDisplay::drawDoorbellAnimation(const DisplaySlot& slot, int64_
+     drawLine(DISPLAY_WIDTH - 10 - pulse, 31, DISPLAY_WIDTH - 42 - pulse / 2, 0);
+ 
+     fillRect(18, 8, 110, 27, false);
+-    drawTinyBellIcon(6, 0, frame);
+-    drawTinyBellIcon(DISPLAY_WIDTH - 18, 0, static_cast<uint8_t>(frame + 19));
+-    drawTextCentered(0, (frame / 6) % 2 == 0 ? "DOORBELL" : "RING RING");
+-    drawBigTextCentered(12, "RING!");
++    int titleOffset = triangleWave(frame, 64, 3);
++    const char* message = (frame / 12) % 2 == 0 ? "DOORBELL" : "RING RING";
++    int ringWidth = bigTextWidth("RING!");
++    int ringX = (DISPLAY_WIDTH - ringWidth) / 2 + triangleWave(frame, 54, 5);
++    int ringY = 12 + triangleWave(static_cast<int>(frame) + slot.index * 7, 48, 1);
++
++    drawTextCentered(0, message, static_cast<int8_t>(titleOffset));
++    drawBigTextAt(ringX, ringY, "RING!");
++    clearTextScan(ringX, ringY, ringWidth, 14, static_cast<uint8_t>(frame * 2));
+     drawBurnInMarkers(slot, now);
+ }
+ 
+@@ -896,61 +820,20 @@ void Ssd1306StatusDisplay::drawBurnInMarkers(const DisplaySlot& slot, int64_t no
+     }
+ }
+ 
+-void Ssd1306StatusDisplay::drawTinyLockIcon(int x, int y, const char* status, uint8_t frame)
++void Ssd1306StatusDisplay::clearTextScan(int x, int y, int width, int height, uint8_t frame)
+ {
+-    bool locked = statusLooksLocked(status);
+-    bool unlocked = statusLooksUnlocked(status);
+-    bool busy = statusLooksBusy(status);
+-    bool alert = statusLooksAlert(status);
+-    int bob = busy ? static_cast<int>((frame / 7) % 2) : 0;
+-    int shake = alert ? static_cast<int>((frame / 3) % 3) - 1 : 0;
+-    int sx = x + shake;
+-    int sy = y + bob;
+-
+-    drawRect(sx + 3, sy + 4, sx + 10, sy + 7);
+-    setPixel(sx + 6, sy + 6);
+-
+-    if(locked || busy)
++    if(width <= 0 || height <= 0)
+     {
+-        drawLine(sx + 5, sy + 4, sx + 5, sy + 2);
+-        drawLine(sx + 5, sy + 2, sx + 8, sy + 2);
+-        drawLine(sx + 8, sy + 2, sx + 8, sy + 4);
+-    }
+-    else
+-    {
+-        drawLine(sx + 5, sy + 4, sx + 5, sy + 1);
+-        drawLine(sx + 5, sy + 1, sx + 9, sy + 1);
+-        drawLine(sx + 9, sy + 1, sx + 11, sy + 3);
+-    }
+-
+-    if(unlocked)
+-    {
+-        setPixel(sx + 12, sy + 3);
+-        setPixel(sx + 12, sy + 6);
++        return;
+     }
+-}
+-
+-void Ssd1306StatusDisplay::drawTinyBellIcon(int x, int y, uint8_t frame)
+-{
+-    int bob = static_cast<int>((frame / 6) % 2);
+-    int swing = static_cast<int>((frame / 4) % 3) - 1;
+-    int sx = x + swing;
+-    int sy = y + bob;
+-
+-    drawLine(sx + 6, sy + 1, sx + 8, sy + 1);
+-    drawLine(sx + 4, sy + 3, sx + 4, sy + 6);
+-    drawLine(sx + 10, sy + 3, sx + 10, sy + 6);
+-    drawLine(sx + 4, sy + 3, sx + 6, sy + 1);
+-    drawLine(sx + 10, sy + 3, sx + 8, sy + 1);
+-    drawLine(sx + 3, sy + 6, sx + 11, sy + 6);
+-    setPixel(sx + 7, sy + 7);
+ 
+-    if(((frame / 5) % 2) == 0)
++    int span = width + height + 18;
++    int stripe = static_cast<int>((frame * 4) % span) - height - 9;
++    for(int row = 0; row < height; row++)
+     {
+-        setPixel(sx + 1, sy + 3);
+-        setPixel(sx + 13, sy + 3);
+-        setPixel(sx + 0, sy + 5);
+-        setPixel(sx + 14, sy + 5);
++        int px = x + stripe + row / 2;
++        setPixel(px, y + row, false);
++        setPixel(px + 1, y + row, false);
+     }
+ }
+ 

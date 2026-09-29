@@ -4067,19 +4067,29 @@ void NukiWrapper::updateGpioOutputs()
     const auto& pinConfiguration = _gpio->pinConfiguration();
 
     const LockState& lockState = _keyTurnerState.lockState;
+    bool locked = lockState == LockState::Locked || lockState == LockState::Locking;
+    bool motorBlocked = lockState == LockState::MotorBlocked;
+
+    _gpio->setWs2812TriggerState(Ws2812Trigger::LockLocked, locked);
+    _gpio->setWs2812TriggerState(Ws2812Trigger::LockUnlocked, !locked);
+    _gpio->setWs2812TriggerState(Ws2812Trigger::LockMotorBlocked, motorBlocked);
+
+    char lockStateStr[20];
+    lockstateToString(lockState, lockStateStr);
+    _gpio->setStatusDisplayLockStatus(lockStateStr);
 
     for(const auto& entry : pinConfiguration)
     {
         switch(entry.role)
         {
         case PinRole::OutputHighLocked:
-            _gpio->setPinOutput(entry.pin, lockState == LockState::Locked || lockState == LockState::Locking ? HIGH : LOW);
+            _gpio->setPinOutput(entry.pin, locked ? HIGH : LOW);
             break;
         case PinRole::OutputHighUnlocked:
-            _gpio->setPinOutput(entry.pin, lockState == LockState::Locked || lockState == LockState::Locking ? LOW : HIGH);
+            _gpio->setPinOutput(entry.pin, locked ? LOW : HIGH);
             break;
         case PinRole::OutputHighMotorBlocked:
-            _gpio->setPinOutput(entry.pin, lockState == LockState::MotorBlocked  ? HIGH : LOW);
+            _gpio->setPinOutput(entry.pin, motorBlocked ? HIGH : LOW);
             break;
         }
     }

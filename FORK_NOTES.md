@@ -1,10 +1,10 @@
 # Nuki Hub WS2812 Fork Notes
 
-This fork carries a small WS2812/NeoPixel status LED feature set for ESP32 boards with an onboard WS2812 LED.
+This fork carries a small WS2812/NeoPixel status LED feature set for ESP32 boards with an onboard WS2812 LED, plus optional SSD1306 128x32 I2C status display support.
 
 ## Branch Strategy
 
-Keep `master` as close to `technyon/nuki_hub:master` as possible. The `ws2812-status-led` branch stores the WS2812 changes as a small patch stack in `patches/ws2812-status-led/`, plus fork-specific CI/docs. This keeps upstream sync simple and avoids rewriting large source files in the fork until the patch is intentionally applied.
+Keep `master` as close to `technyon/nuki_hub:master` as possible. The `ws2812-status-led` branch stores the feature changes as a small patch stack in `patches/ws2812-status-led/`, plus fork-specific CI/docs. This keeps upstream sync simple and avoids rewriting large source files in the fork until the patch is intentionally applied.
 
 Recommended remotes:
 

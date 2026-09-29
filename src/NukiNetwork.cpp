@@ -685,6 +685,10 @@ void NukiNetwork::updateNetworkStatusLeds()
     bool mqttConnected = _device->mqttConnected();
     bool networkConnected = _device->isConnected();
 
+    _gpio->setWs2812TriggerState(Ws2812Trigger::MqttConnected, mqttConnected);
+    _gpio->setWs2812TriggerState(Ws2812Trigger::NetworkConnected, networkConnected);
+    _gpio->setStatusDisplayConnectivity(networkConnected, mqttConnected);
+
     for (uint8_t pin : _pinsMqttConnected)
     {
         _gpio->setPinOutput(pin, mqttConnected ? HIGH : LOW);
@@ -1440,6 +1444,10 @@ void NukiNetwork::parseGpioTopics(const espMqttClientTypes::MessageProperties &p
 void NukiNetwork::gpioActionCallback(const GpioAction &action, const int &pin)
 {
     _gpioTs[pin] = espMillis();
+    if(action == GpioAction::GeneralInput)
+    {
+        _gpio->triggerWs2812(Ws2812Trigger::GeneralInput);
+    }
 }
 
 void NukiNetwork::disableAutoRestarts()

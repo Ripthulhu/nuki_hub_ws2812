@@ -1,0 +1,263 @@
+diff --git a/src/Ssd1306StatusDisplay.h b/src/Ssd1306StatusDisplay.h
+index a44e1d2..4f51fae 100644
+--- a/src/Ssd1306StatusDisplay.h
++++ b/src/Ssd1306StatusDisplay.h
+@@ -51,10 +51,14 @@ private:
+     void renderSlot(const DisplaySlot& slot, int64_t now);
+     void renderStatusView(const DisplaySlot& slot, const char* title, const char* status, int64_t now);
+     void drawStatusBackdrop(const DisplaySlot& slot, const char* status, int64_t now, bool transition);
++    void drawUnlatchScene(const DisplaySlot& slot, int statusX, int statusY, int statusWidth, int64_t now);
+     void drawStatusChangeAnimation(const DisplaySlot& slot, const char* title, const char* previousStatus, const char* currentStatus, int64_t now);
+     void flushSlot(const DisplaySlot& slot);
+     void clearBuffer();
+     void drawDoorbellAnimation(const DisplaySlot& slot, int64_t now);
++    void drawDoorbellTunnel(uint8_t phase, uint8_t slotIndex);
++    void drawDoorbellStarfield(uint8_t frame, uint8_t slotIndex);
++    void drawDoorbellRasters(uint8_t frame);
+     void drawBurnInMarkers(const DisplaySlot& slot, int64_t now);
+     void clearTextScan(int x, int y, int width, int height, uint8_t frame);
+     void drawText(uint8_t line, const char* text);
+diff --git a/src/Ssd1306StatusDisplay.cpp b/src/Ssd1306StatusDisplay.cpp
+index c70e5ed..2d2c590 100644
+--- a/src/Ssd1306StatusDisplay.cpp
++++ b/src/Ssd1306StatusDisplay.cpp
+@@ -301,9 +301,22 @@ bool labelContains(const char* label, const char* value)
+     return label != nullptr && strstr(label, value) != nullptr;
+ }
+ 
++uint8_t pseudoRandom(uint8_t value)
++{
++    value ^= value << 3;
++    value ^= value >> 5;
++    value ^= value << 1;
++    return value;
++}
++
++bool statusLooksUnlatch(const char* status)
++{
++    return labelEquals(status, "UNLATCH");
++}
++
+ bool statusLooksBusy(const char* status)
+ {
+-    return labelContains(status, "ING") || labelContains(status, "ACTIVE");
++    return labelContains(status, "ING") || labelContains(status, "ACTIVE") || statusLooksUnlatch(status);
+ }
+ 
+ bool statusLooksAlert(const char* status)
+@@ -613,10 +626,12 @@ void Ssd1306StatusDisplay::renderSlot(const DisplaySlot& slot, int64_t now)
+ void Ssd1306StatusDisplay::renderStatusView(const DisplaySlot& slot, const char* title, const char* status, int64_t now)
+ {
+     int statusWidth = bigTextWidth(status);
+-    int statusX = (DISPLAY_WIDTH - statusWidth) / 2 + animatedTextOffsetX(now, slot.index, statusWidth) + burnInOffsetX(now, slot.index);
+-    int statusY = 12 + animatedTextOffsetY(now, slot.index) + burnInOffsetY(now, slot.index);
++    bool unlatch = statusLooksUnlatch(status);
+     int titleOffset = triangleWave(static_cast<int>(now / DISPLAY_FRAME_INTERVAL) + slot.index * 29, 112, 3);
+     uint8_t frame = static_cast<uint8_t>((now / DISPLAY_FRAME_INTERVAL) + slot.index * 17);
++    int statusMotion = unlatch ? triangleWave(frame, 42, 8) : animatedTextOffsetX(now, slot.index, statusWidth);
++    int statusX = (DISPLAY_WIDTH - statusWidth) / 2 + statusMotion + burnInOffsetX(now, slot.index);
++    int statusY = 12 + animatedTextOffsetY(now, slot.index) + burnInOffsetY(now, slot.index);
+ 
+     if(statusWidth < DISPLAY_WIDTH)
+     {
+@@ -625,6 +640,10 @@ void Ssd1306StatusDisplay::renderStatusView(const DisplaySlot& slot, const char*
+ 
+     drawStatusBackdrop(slot, status, now, false);
+     fillRect(0, 10, DISPLAY_WIDTH - 1, 27, false);
++    if(unlatch)
++    {
++        drawUnlatchScene(slot, statusX, statusY, statusWidth, now);
++    }
+     drawTextCentered(0, title, static_cast<int8_t>(titleOffset));
+     drawBigTextAt(statusX, statusY, status);
+     clearTextScan(statusX, statusY, statusWidth, 14, frame);
+@@ -664,6 +683,39 @@ void Ssd1306StatusDisplay::drawStatusBackdrop(const DisplaySlot& slot, const cha
+     }
+ }
+ 
++void Ssd1306StatusDisplay::drawUnlatchScene(const DisplaySlot& slot, int statusX, int statusY, int statusWidth, int64_t now)
++{
++    uint8_t frame = static_cast<uint8_t>((now / DISPLAY_FRAME_INTERVAL) + slot.index * 31);
++    int swing = positiveAbs(triangleWave(frame, 72, 18));
++    int leftEdge = clampValue(statusX - 3 - swing / 8, 0, DISPLAY_WIDTH - 1);
++    int rightEdge = clampValue(statusX + statusWidth + 3 + swing / 8, 0, DISPLAY_WIDTH - 1);
++    int top = 11;
++    int bottom = 26;
++
++    drawLine(6, 15, leftEdge, 15);
++    drawLine(rightEdge, 15, DISPLAY_WIDTH - 7, 15);
++    drawLine(8, 22, leftEdge + 2, 22);
++    drawLine(rightEdge - 2, 22, DISPLAY_WIDTH - 9, 22);
++
++    int hingeX = DISPLAY_WIDTH - 18;
++    int doorX = hingeX - 5 - swing / 2;
++    drawLine(hingeX, top, hingeX, bottom);
++    drawLine(hingeX, top, doorX, top + 3);
++    drawLine(hingeX, bottom, doorX, bottom - 3);
++    drawLine(doorX, top + 3, doorX, bottom - 3);
++    setPixel(doorX + 2, 18);
++
++    int bolt = 8 + static_cast<int>((frame * 3) % 22);
++    drawLine(bolt, 10, bolt + 9, 10);
++    drawLine(DISPLAY_WIDTH - bolt - 9, 27, DISPLAY_WIDTH - bolt, 27);
++
++    if((frame % 12) < 6)
++    {
++        drawLine(leftEdge, statusY - 1, leftEdge + 7, statusY - 1);
++        drawLine(rightEdge - 7, statusY + 15, rightEdge, statusY + 15);
++    }
++}
++
+ void Ssd1306StatusDisplay::drawStatusChangeAnimation(const DisplaySlot& slot, const char* title, const char* previousStatus, const char* currentStatus, int64_t now)
+ {
+     int64_t started = slot.index == 0 ? _lockAnimationStarted : _openerAnimationStarted;
+@@ -680,6 +732,10 @@ void Ssd1306StatusDisplay::drawStatusChangeAnimation(const DisplaySlot& slot, co
+ 
+     drawStatusBackdrop(slot, currentStatus, now, true);
+     fillRect(0, 10, DISPLAY_WIDTH - 1, 27, false);
++    if(statusLooksUnlatch(currentStatus))
++    {
++        drawUnlatchScene(slot, (DISPLAY_WIDTH - currentWidth) / 2, 12, currentWidth, now);
++    }
+     drawTextCentered(0, title, static_cast<int8_t>(titleOffset));
+ 
+     if(progress < 62)
+@@ -733,24 +789,21 @@ void Ssd1306StatusDisplay::flushSlot(const DisplaySlot& slot)
+     }
+ }
+ 
+-void Ssd1306StatusDisplay::drawDoorbellAnimation(const DisplaySlot& slot, int64_t now)
++void Ssd1306StatusDisplay::drawDoorbellTunnel(uint8_t phase, uint8_t slotIndex)
+ {
+-    uint8_t frame = static_cast<uint8_t>(((now - _doorbellStarted) / DISPLAY_FRAME_INTERVAL) % 90);
+-    uint8_t phase = static_cast<uint8_t>((frame + slot.index * 13) % 60);
+-    int pulse = phase < 30 ? phase : 59 - phase;
+-    int centerX = 64;
+-    int centerY = 16;
++    int centerX = 64 + triangleWave(phase + slotIndex * 19, 96, 7);
++    int centerY = 16 + triangleWave(phase + slotIndex * 11, 80, 3);
+ 
+     int previousLeft = centerX;
+     int previousTop = centerY;
+     int previousRight = centerX;
+     int previousBottom = centerY;
+-    for(uint8_t depth = 0; depth < 5; depth++)
++    for(uint8_t depth = 0; depth < 7; depth++)
+     {
+-        int z = (phase + depth * 12) % 60;
+-        int halfW = 12 + (z * 58) / 60;
+-        int halfH = 3 + (z * 15) / 60;
+-        int shift = ((z + slot.index * 9) % 16) - 8;
++        int z = (phase * 2 + depth * 11) % 84;
++        int halfW = 5 + (z * 70) / 84;
++        int halfH = 1 + (z * 18) / 84;
++        int shift = triangleWave(z + slotIndex * 9, 48, 12);
+         int left = centerX - halfW + shift;
+         int right = centerX + halfW + shift;
+         int top = centerY - halfH;
+@@ -770,23 +823,95 @@ void Ssd1306StatusDisplay::drawDoorbellAnimation(const DisplaySlot& slot, int64_
+         previousRight = right;
+         previousBottom = bottom;
+     }
++}
+ 
+-    int sweep = (phase * 5) % (DISPLAY_WIDTH + 24);
+-    drawLine(sweep - 24, 0, sweep - 4, DISPLAY_HEIGHT - 1);
+-    drawLine(DISPLAY_WIDTH - sweep + 24, 0, DISPLAY_WIDTH - sweep + 4, DISPLAY_HEIGHT - 1);
+-    drawLine(10 + pulse, 31, 42 + pulse / 2, 0);
+-    drawLine(DISPLAY_WIDTH - 10 - pulse, 31, DISPLAY_WIDTH - 42 - pulse / 2, 0);
++void Ssd1306StatusDisplay::drawDoorbellStarfield(uint8_t frame, uint8_t slotIndex)
++{
++    for(uint8_t i = 0; i < 28; i++)
++    {
++        uint8_t seed = pseudoRandom(static_cast<uint8_t>(i * 17 + slotIndex * 43));
++        int age = (frame * 3 + seed) % 72;
++        int dx = static_cast<int>(seed & 0x0f) - 7;
++        int dy = static_cast<int>((seed >> 4) & 0x07) - 3;
++        if(dx == 0)
++        {
++            dx = i % 2 == 0 ? 2 : -2;
++        }
++        if(dy == 0)
++        {
++            dy = i % 3 == 0 ? 1 : -1;
++        }
++
++        int x = 64 + (dx * age) / 5;
++        int y = 16 + (dy * age) / 4;
++        setPixel(x, y);
++        if(age > 24)
++        {
++            setPixel(x - (dx > 0 ? 1 : -1), y - (dy > 0 ? 1 : -1));
++        }
++        if(age > 48)
++        {
++            setPixel(x - (dx > 0 ? 2 : -2), y);
++        }
++    }
++}
++
++void Ssd1306StatusDisplay::drawDoorbellRasters(uint8_t frame)
++{
++    for(uint8_t i = 0; i < 5; i++)
++    {
++        int y = (frame * 2 + i * 7) % (DISPLAY_HEIGHT + 4) - 2;
++        int left = triangleWave(frame + i * 11, 96, 18);
++        drawLine(left, y, DISPLAY_WIDTH - 1 - left / 2, y);
++        if((i % 2) == 0)
++        {
++            drawLine(DISPLAY_WIDTH - 1 - left, y + 1, left / 2, y + 1);
++        }
++    }
++}
++
++void Ssd1306StatusDisplay::drawDoorbellAnimation(const DisplaySlot& slot, int64_t now)
++{
++    uint16_t frame = static_cast<uint16_t>((now - _doorbellStarted) / DISPLAY_FRAME_INTERVAL);
++    uint8_t phase = static_cast<uint8_t>(frame + slot.index * 17);
++    int centerX = 64 + triangleWave(phase, 96, 4);
++    int centerY = 17 + triangleWave(phase + 23, 80, 2);
++    int pulse = positiveAbs(triangleWave(phase, 72, 26));
++
++    drawDoorbellRasters(phase);
++    drawDoorbellStarfield(phase, slot.index);
++    drawDoorbellTunnel(phase, slot.index);
++
++    int sweep = (phase * 5) % (DISPLAY_WIDTH + 32);
++    drawLine(sweep - 32, 0, sweep - 4, DISPLAY_HEIGHT - 1);
++    drawLine(DISPLAY_WIDTH - sweep + 32, 0, DISPLAY_WIDTH - sweep + 4, DISPLAY_HEIGHT - 1);
++    drawLine(8 + pulse / 2, 31, 43 + pulse / 3, 0);
++    drawLine(DISPLAY_WIDTH - 8 - pulse / 2, 31, DISPLAY_WIDTH - 43 - pulse / 3, 0);
++
++    for(uint8_t ring = 0; ring < 3; ring++)
++    {
++        int radius = (pulse + ring * 18) % 56;
++        int halfH = 3 + radius / 5;
++        drawLine(centerX, centerY - halfH, centerX + radius, centerY);
++        drawLine(centerX + radius, centerY, centerX, centerY + halfH);
++        drawLine(centerX, centerY + halfH, centerX - radius, centerY);
++        drawLine(centerX - radius, centerY, centerX, centerY - halfH);
++    }
+ 
+     fillRect(18, 8, 110, 27, false);
+-    int titleOffset = triangleWave(frame, 64, 3);
+-    const char* message = (frame / 12) % 2 == 0 ? "DOORBELL" : "RING RING";
++    int titleOffset = triangleWave(phase, 64, 4);
++    const char* message = (phase / 10) % 2 == 0 ? "DOORBELL" : "RING RING";
+     int ringWidth = bigTextWidth("RING!");
+-    int ringX = (DISPLAY_WIDTH - ringWidth) / 2 + triangleWave(frame, 54, 5);
+-    int ringY = 12 + triangleWave(static_cast<int>(frame) + slot.index * 7, 48, 1);
++    int ringX = (DISPLAY_WIDTH - ringWidth) / 2 + triangleWave(phase, 54, 7);
++    int ringY = 12 + triangleWave(static_cast<int>(phase) + slot.index * 7, 48, 2);
+ 
+     drawTextCentered(0, message, static_cast<int8_t>(titleOffset));
+     drawBigTextAt(ringX, ringY, "RING!");
+-    clearTextScan(ringX, ringY, ringWidth, 14, static_cast<uint8_t>(frame * 2));
++    clearTextScan(ringX, ringY, ringWidth, 14, static_cast<uint8_t>(phase * 3));
++
++    int sparkle = (phase * 7) % DISPLAY_WIDTH;
++    drawLine(sparkle - 8, 5, sparkle + 8, 5);
++    drawLine(DISPLAY_WIDTH - sparkle - 8, 30, DISPLAY_WIDTH - sparkle + 8, 30);
+     drawBurnInMarkers(slot, now);
+ }
+ 

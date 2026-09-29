@@ -5130,6 +5130,22 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
 {
     int params = request->params();
     std::vector<PinEntry> pinConfiguration;
+    int ws2812Pin = -1;
+    int ws2812Brightness = _preferences->getInt(preference_ws2812_brightness, 32);
+    bool ssd1306Enabled = _preferences->getBool(preference_ssd1306_enabled, false);
+    int ssd1306Sda = _preferences->getInt(preference_ssd1306_sda, -1);
+    int ssd1306Scl = _preferences->getInt(preference_ssd1306_scl, -1);
+    int ssd1306Address = _preferences->getInt(preference_ssd1306_address, 60);
+    bool ssd1306SecondEnabled = _preferences->getBool(preference_ssd1306_second_enabled, false);
+    int ssd1306SecondSda = _preferences->getInt(preference_ssd1306_second_sda, -1);
+    int ssd1306SecondScl = _preferences->getInt(preference_ssd1306_second_scl, -1);
+    int ssd1306SecondAddress = _preferences->getInt(preference_ssd1306_second_address, 60);
+    bool testWs2812 = false;
+    bool testSsd1306 = false;
+    Ws2812Effect ws2812Effects[WS2812_TRIGGER_COUNT];
+    uint8_t ws2812Brightnesses[WS2812_TRIGGER_COUNT];
+    Ws2812StatusLed::loadEffects(_preferences, ws2812Effects);
+    Ws2812StatusLed::loadBrightnesses(_preferences, ws2812Brightnesses, ws2812Brightness);
 
     for(int index = 0; index < params; index++)
     {
@@ -5142,10 +5158,104 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
                 _preferences->putBool(preference_retain_gpio, (p->value() == "1"));
             }
         }
+        else if(p->name() == "WSBRIGHT")
+        {
+            ws2812Brightness = p->value().toInt();
+            if(ws2812Brightness < 1)
+            {
+                ws2812Brightness = 1;
+            }
+            else if(ws2812Brightness > 255)
+            {
+                ws2812Brightness = 255;
+            }
+        }
+        else if(p->name().startsWith("WSBR"))
+        {
+            int trigger = p->name().substring(4).toInt();
+            int brightness = p->value().toInt();
+            if(brightness < 1)
+            {
+                brightness = 1;
+            }
+            else if(brightness > 255)
+            {
+                brightness = 255;
+            }
+            if(trigger >= 0 && trigger < WS2812_TRIGGER_COUNT)
+            {
+                ws2812Brightnesses[trigger] = static_cast<uint8_t>(brightness);
+            }
+        }
+        else if(p->name().startsWith("WSFX"))
+        {
+            int trigger = p->name().substring(4).toInt();
+            int effect = p->value().toInt();
+            if(trigger >= 0 && trigger < WS2812_TRIGGER_COUNT && effect >= 0 && effect < WS2812_EFFECT_COUNT)
+            {
+                ws2812Effects[trigger] = static_cast<Ws2812Effect>(effect);
+            }
+        }
+        else if(p->name() == "WSTEST")
+        {
+            testWs2812 = true;
+        }
+        else if(p->name() == "SSDENA")
+        {
+            ssd1306Enabled = p->value() == "1";
+        }
+        else if(p->name() == "SSDSDA")
+        {
+            ssd1306Sda = p->value().toInt();
+        }
+        else if(p->name() == "SSDSCL")
+        {
+            ssd1306Scl = p->value().toInt();
+        }
+        else if(p->name() == "SSDADDR")
+        {
+            ssd1306Address = p->value().toInt();
+            if(ssd1306Address < 1 || ssd1306Address > 127)
+            {
+                ssd1306Address = 60;
+            }
+        }
+        else if(p->name() == "SSD2ENA")
+        {
+            ssd1306SecondEnabled = p->value() == "1";
+        }
+        else if(p->name() == "SSD2SDA")
+        {
+            ssd1306SecondSda = p->value().toInt();
+        }
+        else if(p->name() == "SSD2SCL")
+        {
+            ssd1306SecondScl = p->value().toInt();
+        }
+        else if(p->name() == "SSD2ADDR")
+        {
+            ssd1306SecondAddress = p->value().toInt();
+            if(ssd1306SecondAddress < 1 || ssd1306SecondAddress > 127)
+            {
+                ssd1306SecondAddress = 60;
+            }
+        }
+        else if(p->name() == "SSDTEST")
+        {
+            testSsd1306 = true;
+        }
         else
         {
             PinRole role = (PinRole)p->value().toInt();
-            if(role != PinRole::Disabled)
+            if(role == PinRole::Ws2812Data)
+            {
+                ws2812Pin = p->name().toInt();
+                PinEntry entry;
+                entry.pin = ws2812Pin;
+                entry.role = role;
+                pinConfiguration.push_back(entry);
+            }
+            else if(role != PinRole::Disabled && role != PinRole::Ssd1306I2c)
             {
                 PinEntry entry;
                 entry.pin = p->name().toInt();
@@ -5155,7 +5265,27 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
         }
     }
 
+    _preferences->putInt(preference_ws2812_gpio, ws2812Pin);
+    _preferences->putInt(preference_ws2812_brightness, ws2812Brightness);
+    _preferences->putBool(preference_ssd1306_enabled, ssd1306Enabled);
+    _preferences->putInt(preference_ssd1306_sda, ssd1306Sda);
+    _preferences->putInt(preference_ssd1306_scl, ssd1306Scl);
+    _preferences->putInt(preference_ssd1306_address, ssd1306Address);
+    _preferences->putBool(preference_ssd1306_second_enabled, ssd1306SecondEnabled);
+    _preferences->putInt(preference_ssd1306_second_sda, ssd1306SecondSda);
+    _preferences->putInt(preference_ssd1306_second_scl, ssd1306SecondScl);
+    _preferences->putInt(preference_ssd1306_second_address, ssd1306SecondAddress);
+    Ws2812StatusLed::saveEffects(_preferences, ws2812Effects);
+    Ws2812StatusLed::saveBrightnesses(_preferences, ws2812Brightnesses);
     _gpio->savePinConfiguration(pinConfiguration);
+    if(testWs2812)
+    {
+        _gpio->testWs2812();
+    }
+    if(testSsd1306)
+    {
+        _gpio->testStatusDisplay();
+    }
 }
 
 esp_err_t WebCfgServer::buildImportExportHtml(PsychicRequest *request, PsychicResponse* resp)
@@ -6194,6 +6324,7 @@ esp_err_t WebCfgServer::buildNukiConfigHtml(PsychicRequest *request, PsychicResp
     printInputField(&response, "TIMESRV", "NTP server", _preferences->getString(preference_time_server, "pool.ntp.org").c_str(), 255, "");
 
     response.print("</table>");
+
     response.print("<br><input type=\"submit\" name=\"submit\" value=\"Save\">");
     response.print("</form>");
     response.print("</body></html>");
@@ -6224,7 +6355,12 @@ esp_err_t WebCfgServer::buildGpioConfigHtml(PsychicRequest *request, PsychicResp
         printDropDown(&response, pinStr.c_str(), pinDesc.c_str(), "", options, "gpioselect");
         if(std::find(disabledPins.begin(), disabledPins.end(), pin) != disabledPins.end())
         {
-            gpiopreselects.concat("gpio[" + pinStr + "] = '21';");
+            String preselection = getPreselectionForGpio(pin);
+            if(preselection == String((int8_t)PinRole::Disabled))
+            {
+                preselection = String((int8_t)PinRole::Ethernet);
+            }
+            gpiopreselects.concat("gpio[" + pinStr + "] = '" + preselection + "';");
         }
         else
         {
@@ -6233,7 +6369,57 @@ esp_err_t WebCfgServer::buildGpioConfigHtml(PsychicRequest *request, PsychicResp
     }
 
     response.print("</table>");
+
+    std::vector<std::pair<String, String>> ws2812EffectOptions;
+    for(uint8_t effect = 0; effect < WS2812_EFFECT_COUNT; effect++)
+    {
+        Ws2812Effect wsEffect = static_cast<Ws2812Effect>(effect);
+        if(wsEffect == Ws2812Effect::LegacyRainbowFast)
+        {
+            continue;
+        }
+        ws2812EffectOptions.push_back(std::make_pair(String((int)effect), Ws2812StatusLed::getEffectDescription(wsEffect)));
+    }
+
+    Ws2812Effect ws2812Effects[WS2812_TRIGGER_COUNT];
+    uint8_t ws2812Brightnesses[WS2812_TRIGGER_COUNT];
+    Ws2812StatusLed::loadEffects(_preferences, ws2812Effects);
+    Ws2812StatusLed::loadBrightnesses(_preferences, ws2812Brightnesses, _preferences->getInt(preference_ws2812_brightness, 32));
+
+    response.print("<h3>WS2812/NeoPixel Effects</h3>");
+    response.print("<table>");
+    for(uint8_t trigger = 0; trigger < WS2812_TRIGGER_COUNT; trigger++)
+    {
+        String triggerDescription = Ws2812StatusLed::getTriggerDescription(static_cast<Ws2812Trigger>(trigger));
+        String effectToken = "WSFX" + String(trigger);
+        String effectLabel = triggerDescription + " effect";
+        printDropDown(&response,
+                      effectToken.c_str(),
+                      effectLabel.c_str(),
+                      String((int)static_cast<uint8_t>(ws2812Effects[trigger])),
+                      ws2812EffectOptions,
+                      "");
+        String brightnessToken = "WSBR" + String(trigger);
+        String brightnessLabel = triggerDescription + " brightness (1-255)";
+        printInputField(&response, brightnessToken.c_str(), brightnessLabel.c_str(), ws2812Brightnesses[trigger], 3, "");
+    }
+    response.print("</table>");
+
+    response.print("<h3>SSD1306 Status Displays (128x32)</h3>");
+    response.print("<table>");
+    printCheckBox(&response, "SSDENA", "Enable SSD1306 display 1", _preferences->getBool(preference_ssd1306_enabled, false), "");
+    printInputField(&response, "SSDSDA", "Display 1 I2C SDA GPIO", _preferences->getInt(preference_ssd1306_sda, -1), 3, "");
+    printInputField(&response, "SSDSCL", "Display 1 I2C SCL GPIO", _preferences->getInt(preference_ssd1306_scl, -1), 3, "");
+    printInputField(&response, "SSDADDR", "Display 1 I2C address (decimal, 60 = 0x3C)", _preferences->getInt(preference_ssd1306_address, 60), 3, "");
+    printCheckBox(&response, "SSD2ENA", "Enable SSD1306 display 2", _preferences->getBool(preference_ssd1306_second_enabled, false), "");
+    printInputField(&response, "SSD2SDA", "Display 2 I2C SDA GPIO", _preferences->getInt(preference_ssd1306_second_sda, -1), 3, "");
+    printInputField(&response, "SSD2SCL", "Display 2 I2C SCL GPIO", _preferences->getInt(preference_ssd1306_second_scl, -1), 3, "");
+    printInputField(&response, "SSD2ADDR", "Display 2 I2C address (decimal, 60 = 0x3C)", _preferences->getInt(preference_ssd1306_second_address, 60), 3, "");
+    response.print("</table>");
+
     response.print("<br><input type=\"submit\" name=\"submit\" value=\"Save\">");
+    response.print(" <input type=\"submit\" name=\"WSTEST\" value=\"Save and test WS2812/NeoPixel\">");
+    response.print(" <input type=\"submit\" name=\"SSDTEST\" value=\"Save and test SSD1306 displays\">");
     response.print("</form>");
 
     options = getGpioOptions();
@@ -6249,7 +6435,11 @@ esp_err_t WebCfgServer::buildGpioConfigHtml(PsychicRequest *request, PsychicResp
         response.print("</option>");
     }
 
-    response.print("'; var gpioselects = document.getElementsByClassName('gpioselect'); for (let i = 0; i < gpioselects.length; i++) { gpioselects[i].options.length = 0; gpioselects[i].innerHTML = gpiooptions; gpioselects[i].value = gpio[gpioselects[i].name]; if(gpioselects[i].value == 21) { gpioselects[i].disabled = true; } }</script>");
+    response.print("'; var gpioselects = document.getElementsByClassName('gpioselect'); var disabledRoles=['");
+    response.print((int)PinRole::Ethernet);
+    response.print("','");
+    response.print((int)PinRole::Ssd1306I2c);
+    response.print("']; for (let i = 0; i < gpioselects.length; i++) { gpioselects[i].options.length = 0; gpioselects[i].innerHTML = gpiooptions; gpioselects[i].value = gpio[gpioselects[i].name]; if(disabledRoles.indexOf(gpioselects[i].value) >= 0) { gpioselects[i].disabled = true; } }</script>");
     response.print("</body></html>");
     return response.endSend();
 }
@@ -6293,6 +6483,7 @@ esp_err_t WebCfgServer::buildInfoHtml(PsychicRequest *request, PsychicResponse* 
 #endif
     response.print("\nBuild date: ");
     response.print(NUKI_HUB_DATE);
+    response.print("\nWS2812/OLED patch: 022-wave");
     response.print("\nUpdater version: ");
     response.print(_preferences->getString(preference_updater_version, ""));
     response.print("\nUpdater build: ");
@@ -7434,6 +7625,21 @@ const std::vector<std::pair<String, String>> WebCfgServer::getGpioOptions() cons
 
 const String WebCfgServer::getPreselectionForGpio(const uint8_t &pin) const
 {
+    if(_preferences->getInt(preference_ws2812_gpio, -1) == pin)
+    {
+        return String((int8_t)PinRole::Ws2812Data);
+    }
+
+    if((_preferences->getBool(preference_ssd1306_enabled, false) &&
+            (pin == _preferences->getInt(preference_ssd1306_sda, -1) ||
+             pin == _preferences->getInt(preference_ssd1306_scl, -1))) ||
+            (_preferences->getBool(preference_ssd1306_second_enabled, false) &&
+             (pin == _preferences->getInt(preference_ssd1306_second_sda, -1) ||
+              pin == _preferences->getInt(preference_ssd1306_second_scl, -1))))
+    {
+        return String((int8_t)PinRole::Ssd1306I2c);
+    }
+
     const std::vector<PinEntry>& pinConfiguration = _gpio->pinConfiguration();
 
     for(const auto& entry : pinConfiguration)

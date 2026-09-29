@@ -1,0 +1,15 @@
+diff --git a/src/Ssd1306StatusDisplay.cpp b/src/Ssd1306StatusDisplay.cpp
+index 8344cd7..6a34e1d 100644
+--- a/src/Ssd1306StatusDisplay.cpp
++++ b/src/Ssd1306StatusDisplay.cpp
+@@ -17,8 +17,8 @@ constexpr int DEFAULT_ADDRESS = 0x3c;
+ constexpr int SECOND_DEFAULT_ADDRESS = 0x3c;
+ constexpr int64_t DISPLAY_FRAME_INTERVAL = 16;
+ constexpr uint32_t I2C_CLOCK_HZ = 1000000;
+-constexpr int64_t DOORBELL_MESSAGE_MS = 10000;
+-constexpr int64_t STATUS_CHANGE_ANIMATION_MS = 2000;
++constexpr int64_t DOORBELL_MESSAGE_MS = 15000;
++constexpr int64_t STATUS_CHANGE_ANIMATION_MS = 4000;
+ constexpr int64_t CONFIGURE_RETRY_INTERVAL = 5000;
+ constexpr uint8_t DISPLAY_WIDTH = 128;
+ constexpr uint8_t DISPLAY_PAGES = 4;

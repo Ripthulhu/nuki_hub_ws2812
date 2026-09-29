@@ -1,0 +1,118 @@
+diff --git a/src/Ssd1306StatusDisplay.h b/src/Ssd1306StatusDisplay.h
+index 1cb9dc1..73eed79 100644
+--- a/src/Ssd1306StatusDisplay.h
++++ b/src/Ssd1306StatusDisplay.h
+@@ -48,8 +48,7 @@ private:
+     bool configureSlot(DisplaySlot& slot);
+     void clearDisplay();
+     void clearSlot(DisplaySlot& slot);
+-    void render(int64_t now);
+-    void flush();
++    void renderSlot(const DisplaySlot& slot, int64_t now);
+     void flushSlot(const DisplaySlot& slot);
+     void clearBuffer();
+     void drawText(uint8_t line, const char* text);
+diff --git a/src/Ssd1306StatusDisplay.cpp b/src/Ssd1306StatusDisplay.cpp
+index 561d138..910f4a7 100644
+--- a/src/Ssd1306StatusDisplay.cpp
++++ b/src/Ssd1306StatusDisplay.cpp
+@@ -268,8 +268,9 @@ bool Ssd1306StatusDisplay::configureSlot(DisplaySlot& slot)
+     sendCommand(slot, 0x40);
+     sendCommand(slot, 0x8d, 0x14);
+     sendCommand(slot, 0x20, 0x00);
+-    sendCommand(slot, 0xa1);
+-    sendCommand(slot, 0xc8);
++    // Flip the module 180 degrees from the previous A1/C8 orientation.
++    sendCommand(slot, 0xa0);
++    sendCommand(slot, 0xc0);
+     sendCommand(slot, 0xda, 0x02);
+     sendCommand(slot, 0x81, 0x8f);
+     sendCommand(slot, 0xd9, 0xf1);
+@@ -363,35 +364,60 @@ void Ssd1306StatusDisplay::update()
+         return;
+     }
+ 
+-    render(now);
+-    flush();
++    for(const auto& slot : _slots)
++    {
++        if(slot.initialized)
++        {
++            renderSlot(slot, now);
++            flushSlot(slot);
++        }
++    }
+     _lastRefresh = now;
+     _dirty = false;
+ }
+ 
+-void Ssd1306StatusDisplay::render(int64_t now)
++void Ssd1306StatusDisplay::renderSlot(const DisplaySlot& slot, int64_t now)
+ {
+     (void)now;
+     clearBuffer();
+ 
+     char line[22];
+-    if(_hasLockStatus)
+-    {
+-        snprintf(line, sizeof(line), "LOCK:%s", _lockStatus);
+-    }
+-    else
++    if(slot.index == 0)
+     {
+-        snprintf(line, sizeof(line), "NUKI HUB");
++        drawText(0, "DISPLAY 1 LOCK");
++        if(_hasLockStatus)
++        {
++            snprintf(line, sizeof(line), "LOCK:%s", _lockStatus);
++        }
++        else
++        {
++            snprintf(line, sizeof(line), "LOCK:UNKNOWN");
++        }
++        drawText(1, line);
++
++        snprintf(line, sizeof(line), "NET:%s", _networkConnected ? "OK" : "--");
++        drawText(2, line);
++
++        if(_messageUntil > 0 && _message[0] != '\0')
++        {
++            drawText(3, _message);
++        }
++        else
++        {
++            snprintf(line, sizeof(line), "MQTT:%s", _mqttConnected ? "OK" : "--");
++            drawText(3, line);
++        }
++        return;
+     }
+-    drawText(0, line);
+ 
++    drawText(0, "DISPLAY 2 OPENER");
+     if(_hasOpenerStatus)
+     {
+         snprintf(line, sizeof(line), "OPEN:%s", _openerStatus);
+     }
+     else
+     {
+-        snprintf(line, sizeof(line), "STATUS DISPLAY");
++        snprintf(line, sizeof(line), "OPEN:UNKNOWN");
+     }
+     drawText(1, line);
+ 
+@@ -402,13 +428,9 @@ void Ssd1306StatusDisplay::render(int64_t now)
+     {
+         drawText(3, _message);
+     }
+-}
+-
+-void Ssd1306StatusDisplay::flush()
+-{
+-    for(const auto& slot : _slots)
++    else
+     {
+-        flushSlot(slot);
++        drawText(3, "DOORBELL READY");
+     }
+ }
+ 

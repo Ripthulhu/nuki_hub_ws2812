@@ -1,0 +1,290 @@
+diff --git a/src/Ssd1306StatusDisplay.h b/src/Ssd1306StatusDisplay.h
+index 226b15c..313dc08 100644
+--- a/src/Ssd1306StatusDisplay.h
++++ b/src/Ssd1306StatusDisplay.h
+@@ -52,6 +52,7 @@ private:
+     void renderStatusView(const DisplaySlot& slot, const char* title, const char* status, int64_t now);
+     void drawStatusBackdrop(const DisplaySlot& slot, const char* status, int64_t now, bool transition);
+     void drawStatusDemoScene(const DisplaySlot& slot, const char* status, int statusX, int statusY, int statusWidth, int64_t now, bool transition);
++    void drawTransitionBurst(const DisplaySlot& slot, const char* previousStatus, const char* currentStatus, int progress, int64_t now);
+     void drawUnlatchScene(const DisplaySlot& slot, int statusX, int statusY, int statusWidth, int64_t now);
+     void drawStatusChangeAnimation(const DisplaySlot& slot, const char* title, const char* previousStatus, const char* currentStatus, int64_t now);
+     void flushSlot(const DisplaySlot& slot);
+diff --git a/src/Ssd1306StatusDisplay.cpp b/src/Ssd1306StatusDisplay.cpp
+index 2cd2214..7c18d08 100644
+--- a/src/Ssd1306StatusDisplay.cpp
++++ b/src/Ssd1306StatusDisplay.cpp
+@@ -717,9 +717,39 @@ void Ssd1306StatusDisplay::drawStatusBackdrop(const DisplaySlot& slot, const cha
+     uint8_t frame = static_cast<uint8_t>(((now / DISPLAY_FRAME_INTERVAL) + slot.index * 19) % 192);
+     bool busy = statusLooksBusy(status);
+     bool alert = statusLooksAlert(status);
+-    int speed = busy || transition ? 5 : 3;
+-    int sweep = static_cast<int>((frame * speed) % (DISPLAY_WIDTH + 36)) - 18;
+-    int breathe = triangleWave(frame, 96, transition ? 5 : 3);
++
++    if(!transition)
++    {
++        int slowFrame = static_cast<int>(((now / 180) + slot.index * 11) % 192);
++        int inset = 4 + (busy ? 1 : 0) + positiveAbs(triangleWave(slowFrame, 128, 1));
++        int marker = static_cast<int>(((now / 320) + slot.index * 13) % 24);
++
++        drawLine(inset, 8, DISPLAY_WIDTH - 1 - inset, 8);
++        drawLine(inset, 28, DISPLAY_WIDTH - 1 - inset, 28);
++        drawLine(inset, 8, inset, 10);
++        drawLine(DISPLAY_WIDTH - 1 - inset, 8, DISPLAY_WIDTH - 1 - inset, 10);
++        drawLine(inset, 26, inset, 28);
++        drawLine(DISPLAY_WIDTH - 1 - inset, 26, DISPLAY_WIDTH - 1 - inset, 28);
++
++        drawLine(6 + marker, 9, 10 + marker, 9);
++        drawLine(DISPLAY_WIDTH - 11 - marker, 29, DISPLAY_WIDTH - 7 - marker, 29);
++        if(busy)
++        {
++            int phase = static_cast<int>(((now / 220) + slot.index * 7) % 18);
++            drawLine(4 + phase, 30, 10 + phase, 30);
++            drawLine(DISPLAY_WIDTH - 11 - phase, 6, DISPLAY_WIDTH - 5 - phase, 6);
++        }
++
++        if(alert && ((slowFrame / 16) % 2) == 0)
++        {
++            drawLine(1, 6, 13, 6);
++            drawLine(114, 30, 126, 30);
++        }
++        return;
++    }
++
++    int sweep = static_cast<int>((frame * 5) % (DISPLAY_WIDTH + 36)) - 18;
++    int breathe = triangleWave(frame, 96, 5);
+     int inset = 3 + positiveAbs(breathe);
+ 
+     drawLine(inset, 8, DISPLAY_WIDTH - 1 - inset, 8);
+@@ -731,11 +761,8 @@ void Ssd1306StatusDisplay::drawStatusBackdrop(const DisplaySlot& slot, const cha
+ 
+     drawLine(sweep, 9, sweep + 18, 9);
+     drawLine(DISPLAY_WIDTH - sweep - 18, 29, DISPLAY_WIDTH - sweep, 29);
+-    if(busy || transition)
+-    {
+-        drawLine(sweep - 9, 30, sweep + 5, 30);
+-        drawLine(DISPLAY_WIDTH - sweep - 5, 6, DISPLAY_WIDTH - sweep + 9, 6);
+-    }
++    drawLine(sweep - 9, 30, sweep + 5, 30);
++    drawLine(DISPLAY_WIDTH - sweep - 5, 6, DISPLAY_WIDTH - sweep + 9, 6);
+ 
+     if(alert)
+     {
+@@ -754,6 +781,129 @@ void Ssd1306StatusDisplay::drawStatusDemoScene(const DisplaySlot& slot, const ch
+     int pulse = positiveAbs(triangleWave(frame, 72, 18));
+     int sweep = static_cast<int>((frame * (transition ? 7 : 5)) % (DISPLAY_WIDTH + 40)) - 20;
+ 
++    if(!transition)
++    {
++        uint8_t quietFrame = static_cast<uint8_t>((now / (DISPLAY_FRAME_INTERVAL * 6)) + slot.index * 13);
++        int quietPulse = positiveAbs(triangleWave(quietFrame, 96, 8));
++        int quietSweep = static_cast<int>((quietFrame * 2) % (DISPLAY_WIDTH + 36)) - 18;
++
++        switch(scene)
++        {
++            case StatusScene::Locked:
++            {
++                int shackleY = 12 + quietPulse / 6;
++                drawLine(5, 14, leftEdge, 14);
++                drawLine(rightEdge, 14, DISPLAY_WIDTH - 6, 14);
++                drawLine(5, 23, leftEdge, 23);
++                drawLine(rightEdge, 23, DISPLAY_WIDTH - 6, 23);
++                drawRect(9, 15, 18, 24);
++                drawLine(11, 15, 11, shackleY);
++                drawLine(16, 15, 16, shackleY);
++                drawLine(11, shackleY, 16, shackleY);
++                drawRect(DISPLAY_WIDTH - 19, 15, DISPLAY_WIDTH - 10, 24);
++                drawLine(DISPLAY_WIDTH - 17, 15, DISPLAY_WIDTH - 17, shackleY);
++                drawLine(DISPLAY_WIDTH - 12, 15, DISPLAY_WIDTH - 12, shackleY);
++                drawLine(DISPLAY_WIDTH - 17, shackleY, DISPLAY_WIDTH - 12, shackleY);
++                return;
++            }
++
++            case StatusScene::Unlocked:
++            case StatusScene::Open:
++            {
++                int hinge = DISPLAY_WIDTH - 16;
++                int door = hinge - 5 - quietPulse / 4;
++                drawLine(6, 22, leftEdge, 22);
++                drawLine(rightEdge, 14, DISPLAY_WIDTH - 22, 14);
++                drawLine(hinge, 11, hinge, 26);
++                drawLine(hinge, 11, door, 14);
++                drawLine(hinge, 26, door, 23);
++                drawLine(door, 14, door, 23);
++                drawLine(8, 17, 17 + quietPulse / 3, 17);
++                return;
++            }
++
++            case StatusScene::Locking:
++                drawLine(quietSweep, 9, quietSweep + 10, 9);
++                drawLine(DISPLAY_WIDTH - quietSweep - 10, 29, DISPLAY_WIDTH - quietSweep, 29);
++                drawLine(8, 18, 18, 18);
++                drawLine(DISPLAY_WIDTH - 19, 18, DISPLAY_WIDTH - 9, 18);
++                return;
++
++            case StatusScene::Unlocking:
++                for(uint8_t pin = 0; pin < 3; pin++)
++                {
++                    int x = 10 + pin * 8;
++                    int y = 8 + positiveAbs(triangleWave(quietFrame + pin * 11, 72, 2));
++                    drawLine(x, 8, x, y);
++                    drawLine(DISPLAY_WIDTH - x, 29, DISPLAY_WIDTH - x, 29 - (y - 8));
++                }
++                return;
++
++            case StatusScene::Unlatch:
++                drawLine(5, 15, leftEdge, 15);
++                drawLine(rightEdge, 15, DISPLAY_WIDTH - 6, 15);
++                drawLine(7, 22, leftEdge + quietPulse / 6, 22);
++                drawLine(rightEdge - quietPulse / 6, 22, DISPLAY_WIDTH - 8, 22);
++                setPixel(18 + quietPulse / 2, 10);
++                setPixel(DISPLAY_WIDTH - 19 - quietPulse / 2, 27);
++                return;
++
++            case StatusScene::RtoActive:
++            {
++                int r = 4 + quietPulse / 3;
++                drawLine(12, 18 - r / 4, 12 + r, 18);
++                drawLine(12 + r, 18, 12, 18 + r / 4);
++                drawLine(DISPLAY_WIDTH - 13, 18 - r / 4, DISPLAY_WIDTH - 13 - r, 18);
++                drawLine(DISPLAY_WIDTH - 13 - r, 18, DISPLAY_WIDTH - 13, 18 + r / 4);
++                return;
++            }
++
++            case StatusScene::CmActive:
++            {
++                int x = (quietFrame * 2) % (DISPLAY_WIDTH + 24) - 12;
++                drawLine(x, 9, x + 9, 14);
++                drawLine(x + 9, 14, x, 19);
++                drawLine(DISPLAY_WIDTH - x, 27, DISPLAY_WIDTH - x - 9, 22);
++                drawLine(DISPLAY_WIDTH - x - 9, 22, DISPLAY_WIDTH - x, 17);
++                return;
++            }
++
++            case StatusScene::Opening:
++            {
++                int halfW = 11 + quietPulse / 4;
++                int halfH = 3 + quietPulse / 12;
++                drawRect(64 - halfW, 18 - halfH, 64 + halfW, 18 + halfH);
++                return;
++            }
++
++            case StatusScene::Blocked:
++                drawLine(5, 11, 15, 21);
++                drawLine(15, 11, 5, 21);
++                drawLine(DISPLAY_WIDTH - 16, 15, DISPLAY_WIDTH - 6, 25);
++                drawLine(DISPLAY_WIDTH - 6, 15, DISPLAY_WIDTH - 16, 25);
++                if((quietFrame % 32) < 16)
++                {
++                    drawLine(18, 29, 33, 29);
++                    drawLine(DISPLAY_WIDTH - 34, 7, DISPLAY_WIDTH - 19, 7);
++                }
++                return;
++
++            case StatusScene::Unknown:
++                drawLine(10, 12, 17, 12);
++                drawLine(17, 12, 17, 17);
++                setPixel(17, 22);
++                drawLine(DISPLAY_WIDTH - 18, 12, DISPLAY_WIDTH - 11, 12);
++                drawLine(DISPLAY_WIDTH - 11, 12, DISPLAY_WIDTH - 11, 17);
++                setPixel(DISPLAY_WIDTH - 11, 22);
++                return;
++
++            default:
++                drawLine(7, 18, leftEdge, 18);
++                drawLine(rightEdge, 18, DISPLAY_WIDTH - 8, 18);
++                return;
++        }
++    }
++
+     switch(scene)
+     {
+         case StatusScene::Locked:
+@@ -899,6 +1049,78 @@ void Ssd1306StatusDisplay::drawStatusDemoScene(const DisplaySlot& slot, const ch
+     }
+ }
+ 
++void Ssd1306StatusDisplay::drawTransitionBurst(const DisplaySlot& slot, const char* previousStatus, const char* currentStatus, int progress, int64_t now)
++{
++    uint8_t frame = static_cast<uint8_t>((now / DISPLAY_FRAME_INTERVAL) + slot.index * 41);
++    StatusScene previousScene = statusSceneFor(previousStatus);
++    StatusScene currentScene = statusSceneFor(currentStatus);
++    int intensity = progress < 50 ? progress : 100 - progress;
++    int centerX = 64 + triangleWave(frame, 64, 5);
++    int centerY = 18 + triangleWave(frame + 17, 72, 3);
++    int radius = 8 + (intensity * 42) / 50;
++
++    for(uint8_t ring = 0; ring < 3; ring++)
++    {
++        int r = (radius + ring * 13) % 54;
++        int halfH = 2 + r / 5;
++        drawLine(centerX, centerY - halfH, centerX + r, centerY);
++        drawLine(centerX + r, centerY, centerX, centerY + halfH);
++        drawLine(centerX, centerY + halfH, centerX - r, centerY);
++        drawLine(centerX - r, centerY, centerX, centerY - halfH);
++    }
++
++    for(uint8_t i = 0; i < 18; i++)
++    {
++        uint8_t seed = pseudoRandom(static_cast<uint8_t>(frame + i * 31 + static_cast<uint8_t>(currentScene) * 13));
++        int age = (progress + seed) % 64;
++        int dx = static_cast<int>(seed & 0x0f) - 7;
++        int dy = static_cast<int>((seed >> 4) & 0x07) - 3;
++        if(dx == 0)
++        {
++            dx = i % 2 == 0 ? 2 : -2;
++        }
++        if(dy == 0)
++        {
++            dy = i % 3 == 0 ? 1 : -1;
++        }
++
++        int x = centerX + (dx * age) / 6;
++        int y = centerY + (dy * age) / 5;
++        setPixel(x, y);
++        if(age > 28)
++        {
++            setPixel(x - (dx > 0 ? 1 : -1), y);
++        }
++    }
++
++    int wipe = (progress * (DISPLAY_WIDTH + 40)) / 100 - 20;
++    drawLine(wipe - 20, 8, wipe + 8, 31);
++    drawLine(wipe - 8, 8, wipe + 20, 31);
++    drawLine(DISPLAY_WIDTH - wipe - 20, 8, DISPLAY_WIDTH - wipe + 8, 31);
++    drawLine(DISPLAY_WIDTH - wipe - 8, 8, DISPLAY_WIDTH - wipe + 20, 31);
++
++    if(previousScene != currentScene)
++    {
++        for(uint8_t i = 0; i < 4; i++)
++        {
++            int y = 7 + ((frame * 2 + i * 6) % 25);
++            int offset = triangleWave(frame + i * 13, 72, 20);
++            drawLine(offset, y, DISPLAY_WIDTH - 1 - offset / 2, y);
++        }
++    }
++
++    if(currentScene == StatusScene::Blocked || currentScene == StatusScene::Unknown)
++    {
++        for(uint8_t i = 0; i < 8; i++)
++        {
++            uint8_t seed = pseudoRandom(static_cast<uint8_t>(frame + i * 19));
++            int y = 9 + (seed % 19);
++            drawLine(seed % 22, y, (seed % 22) + 20, y);
++            drawLine(DISPLAY_WIDTH - 1 - (seed % 22), y, DISPLAY_WIDTH - 21 - (seed % 22), y);
++        }
++    }
++}
++
+ void Ssd1306StatusDisplay::drawUnlatchScene(const DisplaySlot& slot, int statusX, int statusY, int statusWidth, int64_t now)
+ {
+     uint8_t frame = static_cast<uint8_t>((now / DISPLAY_FRAME_INTERVAL) + slot.index * 31);
+@@ -949,6 +1171,7 @@ void Ssd1306StatusDisplay::drawStatusChangeAnimation(const DisplaySlot& slot, co
+     drawStatusBackdrop(slot, currentStatus, now, true);
+     fillRect(0, 10, DISPLAY_WIDTH - 1, 27, false);
+     drawStatusDemoScene(slot, currentStatus, (DISPLAY_WIDTH - currentWidth) / 2, 12, currentWidth, now, true);
++    drawTransitionBurst(slot, previousStatus, currentStatus, progress, now);
+     drawTextCentered(0, title, static_cast<int8_t>(titleOffset));
+ 
+     if(progress < 62)

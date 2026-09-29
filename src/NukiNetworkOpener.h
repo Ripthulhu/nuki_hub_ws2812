@@ -7,11 +7,12 @@
 #include "NukiOpenerConstants.h"
 #include "NukiNetworkLock.h"
 #include "EspMillis.h"
+#include "Gpio.h"
 
 class NukiNetworkOpener : public MqttReceiver
 {
 public:
-    explicit NukiNetworkOpener(NukiNetwork* network, Preferences* preferences, char* buffer, size_t bufferSize);
+    explicit NukiNetworkOpener(NukiNetwork* network, Preferences* preferences, Gpio* gpio, char* buffer, size_t bufferSize);
     virtual ~NukiNetworkOpener() = default;
 
     void initialize();
@@ -67,6 +68,7 @@ private:
 
     NukiNetwork* _network = nullptr;
     NukiPublisher* _nukiPublisher = nullptr;
+    Gpio* _gpio = nullptr;
 
     std::map<uint32_t, String> _authEntries;
     char _mqttPath[181] = {0};
