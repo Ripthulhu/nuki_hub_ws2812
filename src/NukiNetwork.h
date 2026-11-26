@@ -2,6 +2,7 @@
 
 #include <Preferences.h>
 #include <vector>
+#include <atomic>
 #include <map>
 #include "networkDevices/NetworkDevice.h"
 #include "networkDevices/IPConfiguration.h"
@@ -64,6 +65,9 @@ public:
     void publishLongLong(const char* prefix, const char* topic, int64_t value, bool retain);
     void publishBool(const char* prefix, const char* topic, const bool value, bool retain);
     void publishString(const char* prefix, const char* topic, const char* value, bool retain);
+    void publishLatestVersion(const char* version);
+    static bool fetchOtaManifest(JsonDocument& doc, uint16_t timeout);
+    static const char* otaChannel(JsonDocument& doc);
     void publish(const char* prefix, const char *topic, const char *value, bool retain);
     void publish(const char* path, const char *value, bool retain);
     void removeTopic(const String& mqttPath, const String& mqttTopic);
@@ -72,6 +76,7 @@ public:
     void timeZoneIdToString(const Nuki::TimeZoneId timeZoneId, char* str);
 
     void setupHASS(int type, uint32_t nukiId, char* nukiName, const char* firmwareVersion, const char* hardwareVersion, bool hasDoorSensor, bool hasKeypad);
+    bool takeHassRefresh(int type);
     void disableHASS();
     void publishHassTopic(const String& mqttDeviceType,
                           const String& mqttDeviceName,
@@ -86,7 +91,7 @@ public:
                           const String& stateClass,
                           const String& entityCat,
                           const String& commandTopic,
-                          std::vector<std::pair<char*, char*>> additionalEntries
+                          const std::vector<std::pair<const char*, const char*>>& additionalEntries
                          );
     void removeHassTopic(const String& mqttDeviceType, const String& mqttDeviceName, const String& uidString);
 
@@ -101,8 +106,6 @@ private:
     void setMQTTConnectionSettings();
 
     static NukiNetwork* _inst;
-
-    const char* _latestVersion;
 
     Preferences* _preferences;
     IPConfiguration* _ipConfiguration = nullptr;
@@ -165,11 +168,17 @@ private:
     bool _retainGpio = false;
     bool _haEnabled = false;
     bool _haSetupDone = false;
+    std::atomic<uint8_t> _hassPending{0};
+    std::atomic<int64_t> _hassRefreshTs{0};
+    std::atomic<uint32_t> _hassRetryDelay{10000};
+    String _hassStatusTopic;
+    String _hassStatusTopicDefault;
     std::vector<String> _subscribedTopics;
     std::map<String, String> _initTopics;
     int64_t _lastConnectedTs = 0;
     int64_t _lastMaintenanceTs = 0;
-    int64_t _lastUpdateCheckTs = 0;
+    int64_t _nextUpdateCheckTs = 60000;
+    uint8_t _updateCheckFailures = 0;
     int64_t _lastRssiTs = 0;
     bool _mqttEnabled = true;
     int _rssiPublishInterval = 0;

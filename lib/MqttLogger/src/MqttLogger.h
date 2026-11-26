@@ -13,11 +13,31 @@
 #include <Print.h>
 #include <espMqttClient.h>
 #include "PsychicWebSocket.h"
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <atomic>
 
 #define MQTT_MAX_PACKET_SIZE 1024
+#define MQTT_LOGGER_BACKLOG_LINE_LEN 160
 
 extern PsychicWebSocketHandler* websocketHandler;
 extern bool coredumpPrinted;
+
+// A single line of log output handed from the logging path (any task) to the
+// web server task via a queue. socket == -1 means "broadcast to all WebSerial
+// clients"; a real socket number is used for point-to-point replies (ping/pong).
+typedef struct
+{
+    int socket;
+    char *buffer;
+    size_t len;
+} WebsocketMessage;
+
+extern QueueHandle_t wsMessages;
+// Number of connected WebSerial clients. Updated by the web server on
+// connect/close and read (best-effort) from the logging path to skip work when
+// nobody is listening.
+extern std::atomic<uint8_t> webSerialClientCount;
 
 enum MqttLoggerMode {
     MqttAndSerialFallback = 0,
@@ -38,7 +58,15 @@ private:
     uint16_t bufferSize = 0;
     MqttClient* client;
     MqttLoggerMode mode;
+    char* backlog = nullptr;
+    uint16_t backlogLines = 0;
+    uint16_t backlogHead = 0;
+    uint16_t backlogCount = 0;
+    bool backlogDropped = false;
+    bool backlogWasDisconnected = false;
+    portMUX_TYPE backlogMux = portMUX_INITIALIZER_UNLOCKED;
     void sendBuffer();
+    void storeBacklog();
 
 public:
     MqttLogger(MqttLoggerMode mode=MqttLoggerMode::MqttAndSerialFallback);
@@ -56,6 +84,14 @@ public:
 
     uint16_t getBufferSize();
     boolean setBufferSize(uint16_t size);
+
+    // Keep the last lines logged while the MQTT client is disconnected and
+    // publish them once it is connected again, so the log of an outage is not lost.
+    boolean enableBacklog(uint16_t lines, bool psram);
+    void noteDisconnect();
+    void flushBacklog();
 };
+
+extern MqttLogger* mqttLogger;
 
 #endif

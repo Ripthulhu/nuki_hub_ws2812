@@ -42,8 +42,8 @@ effects = enum_values("src/Ws2812StatusLed.h", "Ws2812Effect")
 assert effects["LegacyRainbowFast"] == 24, "Keep the retired effect's saved ID reserved"
 assert effects["BreathSolidWhite"] == 42
 
-web = (root / "src/WebCfgServer.cpp").read_text(encoding="utf-8")
-handler = web.split("void WebCfgServer::processGpioArgs(", 1)[1].split("esp_err_t WebCfgServer::", 1)[0]
+web = (root / "src/WebCfgServerGpio.cpp").read_text(encoding="utf-8")
+handler = web.split("void WebCfgServer::processGpioArgs(", 1)[1].split("WebCfgServer::getGpioOptions(", 1)[0]
 for key in ("RETGPIO", "SSDENA", "SSD2ENA"):
     assert f'isParameterTrue(request, "{key}")' in handler, f"Checkbox duplicates not handled: {key}"
 for key in ("WSBRIGHT", "WSBR", "WSFX", "WSTEST", "SSDTEST", "SSDSDA", "SSDSCL", "SSDADDR",

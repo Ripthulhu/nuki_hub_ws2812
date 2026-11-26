@@ -53,7 +53,7 @@ void BlePresence::publish(NetworkDevice& network)
     if(now < _nextPublish) return;
     _nextPublish = now + 500;
     // A busy or disconnected broker should never build up tracking traffic.
-    if(!network.mqttConnected() || !network.mqttQueueEmpty()) return;
+    if(!network.mqttConnected() || network.mqttQueueSize() != 0) return;
 
     size_t used = 0;
     portENTER_CRITICAL(&_mux);

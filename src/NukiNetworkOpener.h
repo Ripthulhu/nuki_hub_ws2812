@@ -19,9 +19,13 @@ public:
     void update();
 
     void publishKeyTurnerState(const NukiOpener::OpenerState& keyTurnerState, const NukiOpener::OpenerState& lastKeyTurnerState);
+    void publishAvailability(const bool available);
     void publishRing(const bool locked);
+    const int64_t lastRingTs() const;
+    const time_t lastRingTime() const;
     void publishState(NukiOpener::OpenerState lockState);
     void publishAuthorizationInfo(const std::list<NukiOpener::LogEntry>& logEntries, bool latest);
+    uint32_t getLastRollingLog() const;
     void clearAuthorizationInfo();
     void publishCommandResult(const char* resultStr);
     void publishLockstateCommandResult(const char* resultStr);
@@ -40,6 +44,8 @@ public:
     void publishKeypadJsonCommandResult(const char* result);
     void publishTimeControlCommandResult(const char* result);
     void publishAuthCommandResult(const char* result);
+    const String& lastCommandResult() const;
+    uint32_t commandResultCounter() const;
 
     void setLockActionReceivedCallback(LockActionResult (*lockActionReceivedCallback)(const char* value));
     void setConfigUpdateReceivedCallback(void (*configUpdateReceivedCallback)(const char* value));
@@ -49,6 +55,7 @@ public:
     void setAuthCommandReceivedCallback(void (*authCommandReceivedReceivedCallback)(const char* value));
     void onMqttDataReceived(const char* topic, byte* payload, const unsigned int length) override;
     void setupHASS(int type, uint32_t nukiId, char* nukiName, const char* firmwareVersion, const char* hardwareVersion, bool hasDoorSensor, bool hasKeypad);
+    bool hassRefreshRequested();
 
     int mqttConnectionState();
     uint8_t queryCommands();
@@ -70,23 +77,36 @@ private:
     NukiPublisher* _nukiPublisher = nullptr;
     Gpio* _gpio = nullptr;
 
+    void recordCommandResult(const char* result);
+
     std::map<uint32_t, String> _authEntries;
-    char _mqttPath[181] = {0};
+    String _lastCommandResult;
+    uint32_t _commandResultCounter = 0;
+    char _mqttPath[200] = {0};
     bool _firstTunerStatePublish = true;
     bool _haEnabled = false;
     bool _saveLogEnabled = false;
+    bool _publishAuthData = false;
     bool _disableNonJSON = false;
     bool _clearNonJsonKeypad = true;
+    bool _clearKeypadSlotEntities = true;
+    uint _publishedKeypadCount = 0;
+    std::vector<std::string> _keypadHaSlots;
+    bool _clearAuthSlotEntities = true;
+    std::vector<std::string> _authHaSlots;
 
     String _keypadCommandName = "";
     String _keypadCommandCode = "";
     uint _keypadCommandId = 0;
     int _keypadCommandEnabled = 1;
     int64_t _resetRingStateTs = 0;
+    int64_t _lastRingTs = 0;
+    time_t _lastRingTime = 0;
     uint8_t _queryCommands = 0;
     uint32_t _authId = 0;
     char _authName[33];
     uint32_t _lastRollingLog = 0;
+    bool _lastRollingLogReceived = false;
 
     char* _buffer;
     const size_t _bufferSize;

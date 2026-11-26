@@ -1,12 +1,18 @@
 #include <Arduino.h>
 #include "NetworkDevice.h"
+#include "esp_heap_caps.h"
 #include "../Logger.h"
+
+#if !defined(NUKI_HUB_UPDATER)
+MqttLogger* mqttLogger = nullptr;
+#endif
 
 #ifndef NUKI_HUB_UPDATER
 #include "FS.h"
 #include "SPIFFS.h"
 #include "../MqttTopics.h"
 #include "PreferencesKeys.h"
+#include "../util/StringUtil.h"
 
 void NetworkDevice::init()
 {
@@ -110,13 +116,18 @@ void NetworkDevice::init()
             mode = MqttLoggerMode::MqttAndSerial;
         }
 
-        _path = new char[200];
-        memset(_path, 0, sizeof(_path));
+        const size_t pathSize = 200;
+        _path = new char[pathSize]; // sizeof(_path) would be the pointer size, not 200
 
         String pathStr = _preferences->getString(preference_mqtt_lock_path);
         pathStr.concat(mqtt_topic_log);
-        strcpy(_path, pathStr.c_str());
-        Log = new MqttLogger(*getMqttClient(), _path, mode);
+        copyBounded(_path, pathStr, pathSize, "MQTT log path");
+#if !defined(NUKI_HUB_UPDATER)
+        mqttLogger = new MqttLogger(*getMqttClient(), _path, mode);
+        bool psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM) > 0;
+        mqttLogger->enableBacklog(psram ? 128 : 16, psram);
+        Log = mqttLogger;
+#        endif
     }
 }
 void NetworkDevice::update()
@@ -166,6 +177,15 @@ void NetworkDevice::mqttSetKeepAlive(uint16_t keepAlive)
     }
 }
 
+size_t NetworkDevice::mqttQueueSize()
+{
+    MqttClient* client = getMqttClient();
+    if (client == nullptr) {
+        return 0;
+    }
+    return client->queueSize();
+}
+
 uint16_t NetworkDevice::mqttPublish(const char *topic, uint8_t qos, bool retain, const char *payload)
 {
     MqttClient* client = getMqttClient();
@@ -182,12 +202,6 @@ uint16_t NetworkDevice::mqttPublish(const char *topic, uint8_t qos, bool retain,
         return 0;
     }
     return client->publish(topic, qos, retain, payload, length);
-}
-
-bool NetworkDevice::mqttQueueEmpty() const
-{
-    MqttClient* client = getMqttClient();
-    return client != nullptr && client->queueSize() == 0;
 }
 
 bool NetworkDevice::mqttConnected() const
@@ -209,6 +223,15 @@ void NetworkDevice::mqttSetServer(const char *host, uint16_t port)
     {
         _mqttClient->setServer(host, port);
     }
+}
+
+bool NetworkDevice::mqttDisconnected() const
+{
+    MqttClient* client = getMqttClient();
+    if (client == nullptr) {
+        return true;
+    }
+    return client->disconnected();
 }
 
 bool NetworkDevice::mqttConnect()

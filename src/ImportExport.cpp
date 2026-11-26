@@ -1,8 +1,10 @@
+#include <algorithm>
 #include "ImportExport.h"
 #include "EspMillis.h"
 #include "SPIFFS.h"
 #include "Logger.h"
 #include "PreferencesKeys.h"
+#include "util/LowMemory.h"
 #include <DuoAuthLib.h>
 #include <TOTP-RC6236-generator.hpp>
 
@@ -14,7 +16,7 @@ ImportExport::ImportExport(Preferences *preferences)
 
 void ImportExport::readSettings()
 {
-    if (_preferences->getBool(preference_cred_duo_enabled, false))
+    if (_preferences->getBool(preference_cred_duo_enabled, false) && !lowMemoryMode())
     {
         _duoEnabled = true;
         _duoHost = _preferences->getString(preference_cred_duo_host, "");
@@ -347,13 +349,8 @@ void ImportExport::exportHttpsJson(JsonDocument &json)
         else
         {
             Log->println("Reading http_ssl.crt");
-            size_t filesize = file.size();
-            char cert[filesize + 1];
-
-            file.read((uint8_t *)cert, sizeof(cert));
+            json["http_ssl.crt"] = file.readString();
             file.close();
-            cert[filesize] = '\0';
-            json["http_ssl.crt"] = cert;
         }
     }
 
@@ -371,13 +368,8 @@ void ImportExport::exportHttpsJson(JsonDocument &json)
         else
         {
             Log->println("Reading http_ssl.key");
-            size_t filesize = file.size();
-            char key[filesize + 1];
-
-            file.read((uint8_t *)key, sizeof(key));
+            json["http_ssl.key"] = file.readString();
             file.close();
-            key[filesize] = '\0';
-            json["http_ssl.key"] = key;
         }
     }
 }
@@ -398,13 +390,8 @@ void ImportExport::exportMqttsJson(JsonDocument &json)
         else
         {
             Log->println("Reading mqtt_ssl.ca");
-            size_t filesize = file.size();
-            char ca[filesize + 1];
-
-            file.read((uint8_t *)ca, sizeof(ca));
+            json["mqtt_ssl.ca"] = file.readString();
             file.close();
-            ca[filesize] = '\0';
-            json["mqtt_ssl.ca"] = ca;
         }
     }
 
@@ -422,13 +409,8 @@ void ImportExport::exportMqttsJson(JsonDocument &json)
         else
         {
             Log->println("Reading mqtt_ssl.crt");
-            size_t filesize = file.size();
-            char cert[filesize + 1];
-
-            file.read((uint8_t *)cert, sizeof(cert));
+            json["mqtt_ssl.crt"] = file.readString();
             file.close();
-            cert[filesize] = '\0';
-            json["mqtt_ssl.crt"] = cert;
         }
     }
 
@@ -446,13 +428,8 @@ void ImportExport::exportMqttsJson(JsonDocument &json)
         else
         {
             Log->println("Reading mqtt_ssl.key");
-            size_t filesize = file.size();
-            char key[filesize + 1];
-
-            file.read((uint8_t *)key, sizeof(key));
+            json["mqtt_ssl.key"] = file.readString();
             file.close();
-            key[filesize] = '\0';
-            json["mqtt_ssl.key"] = key;
         }
     }
 }
@@ -826,7 +803,8 @@ JsonDocument ImportExport::importJson(JsonDocument &doc)
         if(doc["securityPinCodeLock"].as<String>().length() > 0)
         {
             json["securityPinCodeLock"] = "changed";
-            nukiBlePref.putBytes("securityPinCode", (byte*)(doc["securityPinCodeLock"].as<int>()), 2);
+            uint16_t pincode = doc["securityPinCodeLock"].as<int>();
+            nukiBlePref.putBytes("securityPinCode", &pincode, 2);
             //_nuki->setPin(doc["securityPinCodeLock"].as<int>());
         }
         else
@@ -842,7 +820,8 @@ JsonDocument ImportExport::importJson(JsonDocument &doc)
         if(doc["ultraPinCodeLock"].as<String>().length() > 0)
         {
             json["ultraPinCodeLock"] = "changed";
-            nukiBlePref.putBytes("ultraPinCode", (byte*)(doc["ultraPinCodeLock"].as<int>()), 4);
+            uint32_t ultraPincode = doc["ultraPinCodeLock"].as<int>();
+            nukiBlePref.putBytes("ultraPinCode", &ultraPincode, 4);
             //_nuki->setUltraPin(doc["ultraPinCodeLock"].as<int>());
             _preferences->putInt(preference_lock_gemini_pin, doc["ultraPinCodeLock"].as<int>());
         }
@@ -901,7 +880,8 @@ JsonDocument ImportExport::importJson(JsonDocument &doc)
         if(doc["securityPinCodeOpener"].as<String>().length() > 0)
         {
             json["securityPinCodeOpener"] = "changed";
-            nukiBlePref.putBytes("securityPinCode", (byte*)(doc["securityPinCodeOpener"].as<int>()), 2);
+            uint16_t pincode = doc["securityPinCodeOpener"].as<int>();
+            nukiBlePref.putBytes("securityPinCode", &pincode, 2);
             //_nukiOpener->setPin(doc["securityPinCodeOpener"].as<int>());
         }
         else

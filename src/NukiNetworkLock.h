@@ -27,6 +27,7 @@ public:
     bool update();
 
     void publishKeyTurnerState(const NukiLock::KeyTurnerState& keyTurnerState, const NukiLock::KeyTurnerState& lastKeyTurnerState);
+    void publishAvailability(const bool available);
     void publishState(NukiLock::LockState lockState);
     void publishAuthorizationInfo(const std::list<NukiLock::LogEntry>& logEntries, bool latest);
     void clearAuthorizationInfo();
@@ -47,6 +48,8 @@ public:
     void publishKeypadJsonCommandResult(const char* result);
     void publishTimeControlCommandResult(const char* result);
     void publishAuthCommandResult(const char* result);
+    const String& lastCommandResult() const;
+    uint32_t commandResultCounter() const;
     void publishOffAction(const int value);
     void publishOverrideDoorSensorOverrideResult(const char* result);
 
@@ -61,8 +64,10 @@ public:
     void setAuthCommandReceivedCallback(void (*authCommandReceivedReceivedCallback)(const char* value));
     void onMqttDataReceived(const char* topic, byte* payload, const unsigned int length) override;
     void setupHASS(int type, uint32_t nukiId, char* nukiName, const char* firmwareVersion, const char* hardwareVersion, bool hasDoorSensor, bool hasKeypad);
+    bool hassRefreshRequested();
 
     const uint32_t getAuthId() const;
+    uint32_t getLastRollingLog() const;
     const char* getAuthName();
     const int mqttConnectionState();
     const uint8_t queryCommands();
@@ -83,14 +88,23 @@ private:
     NukiOfficial* _nukiOfficial = nullptr;
     Preferences* _preferences = nullptr;
 
+    void recordCommandResult(const char* result);
+
     std::map<uint32_t, String> _authEntries;
-    char _mqttPath[181] = {0};
+    String _lastCommandResult;
+    uint32_t _commandResultCounter = 0;
+    char _mqttPath[200] = {0};
 
     bool _firstTunerStatePublish = true;
     bool _haEnabled = false;
     bool _saveLogEnabled = false;
     bool _disableNonJSON = false;
     bool _clearNonJsonKeypad = true;
+    bool _clearKeypadSlotEntities = true;
+    uint _publishedKeypadCount = 0;
+    std::vector<std::string> _keypadHaSlots;
+    bool _clearAuthSlotEntities = true;
+    std::vector<std::string> _authHaSlots;
     bool _offConnected = false;
     bool _hybridRebootOnDisconnect = false;
     bool _isUltra = false;
@@ -101,6 +115,7 @@ private:
     int _keypadCommandEnabled = 1;
     uint8_t _queryCommands = 0;
     uint32_t _lastRollingLog = 0;
+    bool _lastRollingLogReceived = false;
     uint32_t _authId = 0;
     int64_t _offLastConnected = 0;
     DoorSensorOverride _requestDoorSensorOverride = DoorSensorOverride::NoOverride;

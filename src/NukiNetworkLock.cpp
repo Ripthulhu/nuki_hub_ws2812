@@ -1,4 +1,7 @@
+#include <algorithm>
 #include "NukiNetworkLock.h"
+#include "NukiJson.h"
+#include "PsramJsonAllocator.h"
 #include "Arduino.h"
 #include "Config.h"
 #include "MqttTopics.h"
@@ -9,8 +12,9 @@
 #include <ctype.h>
 #include "hal/wdt_hal.h"
 #include "util/NukiHelper.h"
+#include "util/StringUtil.h"
 
-extern bool forceEnableWebServer;
+extern bool& forceEnableWebServer;
 extern const uint8_t x509_crt_imported_bundle_bin_start[] asm("_binary_x509_crt_bundle_start");
 extern const uint8_t x509_crt_imported_bundle_bin_end[]   asm("_binary_x509_crt_bundle_end");
 
@@ -43,12 +47,7 @@ void NukiNetworkLock::initialize()
 
     String mqttPath = _preferences->getString(preference_mqtt_lock_path, "");
     mqttPath.concat("/lock");
-
-    size_t len = mqttPath.length();
-    for(int i=0; i < len; i++)
-    {
-        _mqttPath[i] = mqttPath.charAt(i);
-    }
+    copyBounded(_mqttPath, mqttPath, sizeof(_mqttPath), "MQTT lock path");
 
     _haEnabled = _preferences->getString(preference_mqtt_hass_discovery, "") != "";
     _disableNonJSON = _preferences->getBool(preference_disable_non_json, false);
@@ -74,6 +73,7 @@ void NukiNetworkLock::initialize()
     _network->initTopic(_mqttPath, mqtt_topic_auth_action, "--");
     _network->initTopic(_mqttPath, mqtt_topic_timecontrol_action, "--");
     _network->initTopic(_mqttPath, mqtt_topic_keypad_json_action, "--");
+    _network->initTopic(_mqttPath, mqtt_topic_lock_log_rolling, "");
     _network->initTopic(_mqttPath, mqtt_topic_lock_retry, "0");
 
     _network->removeTopic(_mqttPath, mqtt_topic_hybrid_state);
@@ -208,12 +208,24 @@ void NukiNetworkLock::onMqttDataReceived(const char* topic, byte* payload, const
 
     if(_network->mqttRecentlyConnected() && _network->pathEquals(_mqttPath, mqtt_topic_lock_action, topic))
     {
-        Log->println("MQTT recently connected, ignoring lock action.");
+        if(strcmp(data, "") != 0 &&
+                strcmp(data, "--") != 0 &&
+                strcmp(data, "ack") != 0 &&
+                strcmp(data, "unknown_action") != 0 &&
+                strcmp(data, "denied") != 0 &&
+                strcmp(data, "error") != 0 &&
+                strcmp(data, "ignored") != 0)
+        {
+            Log->println("MQTT recently connected, ignoring lock action.");
+            _nukiPublisher->publishString(mqtt_topic_lock_action, "ignored", false);
+        }
         return;
     }
 
     if(comparePrefixedPath(topic, mqtt_topic_lock_log_rolling_last) && !_saveLogEnabled)
     {
+        _lastRollingLogReceived = true;
+
         if(strcmp(data, "") == 0 ||
                 strcmp(data, "--") == 0)
         {
@@ -247,7 +259,8 @@ void NukiNetworkLock::onMqttDataReceived(const char* topic, byte* payload, const
                 strcmp(data, "ack") == 0 ||
                 strcmp(data, "unknown_action") == 0 ||
                 strcmp(data, "denied") == 0 ||
-                strcmp(data, "error") == 0)
+                strcmp(data, "error") == 0 ||
+                strcmp(data, "ignored") == 0)
         {
             return;
         }
@@ -428,16 +441,11 @@ void NukiNetworkLock::publishKeyTurnerState(const NukiLock::KeyTurnerState& keyT
     if(!_nukiOfficial->getOffConnected())
     {
         lockstateToString(keyTurnerState.lockState, str);
+        _nukiPublisher->publishString(mqtt_topic_lock_state, str, true);
 
-        if(keyTurnerState.lockState != NukiLock::LockState::Undefined)
+        if(_haEnabled)
         {
-
-            _nukiPublisher->publishString(mqtt_topic_lock_state, str, true);
-
-            if(_haEnabled)
-            {
-                publishState(keyTurnerState.lockState);
-            }
+            publishState(keyTurnerState.lockState);
         }
 
         json["lock_state"] = str;
@@ -446,15 +454,6 @@ void NukiNetworkLock::publishKeyTurnerState(const NukiLock::KeyTurnerState& keyT
     {
         lockstateToString((NukiLock::LockState)_nukiOfficial->getOffState(), str);
         json["lock_state"] = str;
-    }
-
-    if(strcmp(str, "undefined") == 0)
-    {
-        _nukiPublisher->publishString(mqtt_topic_lock_availability, "offline", true);
-    }
-    else
-    {
-        _nukiPublisher->publishString(mqtt_topic_lock_availability, "online", true);
     }
 
     json["lockngo_state"] = keyTurnerState.lockNgoTimer != 255 ? keyTurnerState.lockNgoTimer : 0;
@@ -648,11 +647,17 @@ void NukiNetworkLock::publishState(NukiLock::LockState lockState)
     case NukiLock::LockState::Calibration:
     case NukiLock::LockState::BootRun:
     case NukiLock::LockState::MotorBlocked:
+    case NukiLock::LockState::Undefined:
         _nukiPublisher->publishString(mqtt_topic_lock_ha_state, "jammed", true);
         break;
     default:
         break;
     }
+}
+
+void NukiNetworkLock::publishAvailability(const bool available)
+{
+    _nukiPublisher->publishString(mqtt_topic_lock_availability, available ? "online" : "offline", true);
 }
 
 void NukiNetworkLock::publishAuthorizationInfo(const std::list<NukiLock::LogEntry>& logEntries, bool latest)
@@ -661,7 +666,8 @@ void NukiNetworkLock::publishAuthorizationInfo(const std::list<NukiLock::LogEntr
     char authName[33];
     uint32_t authIndex = 0;
 
-    JsonDocument json;
+    PsramJsonAllocator allocator;
+    JsonDocument json(&allocator);
 
     for(const auto& log : logEntries)
     {
@@ -688,7 +694,7 @@ void NukiNetworkLock::publishAuthorizationInfo(const std::list<NukiLock::LogEntr
                 if(authName[sizeName - 1] != '\0' && _authEntries.count(getAuthId()) > 0)
                 {
                     memset(_authName, 0, sizeof(_authName));
-                    memcpy(_authName, _authEntries[getAuthId()].c_str(), sizeof(_authEntries[getAuthId()].c_str()));
+                    strncpy(_authName, _authEntries[getAuthId()].c_str(), sizeof(_authName) - 1);
                 }
             }
         }
@@ -759,13 +765,17 @@ void NukiNetworkLock::publishAuthorizationInfo(const std::list<NukiLock::LogEntr
 
             memset(str, 0, sizeof(str));
 
-            if(log.data[2] == 9)
+            if(log.data[2] == (uint8_t)NukiLock::LogEntryCompletionStatus::NotAuthorized)
             {
                 entry["completionStatus"] = "notAuthorized";
             }
-            else if (log.data[2] == 224)
+            else if (log.data[2] == (uint8_t)NukiLock::LogEntryCompletionStatus::InvalidCode)
             {
                 entry["completionStatus"] = "invalidCode";
+            }
+            else if (log.data[2] == (uint8_t)NukiLock::LogEntryCompletionStatus::InvalidFingerprint)
+            {
+                entry["completionStatus"] = "invalidFingerprint";
             }
             else
             {
@@ -794,34 +804,30 @@ void NukiNetworkLock::publishAuthorizationInfo(const std::list<NukiLock::LogEntr
             break;
         }
 
-        if(log.index > _lastRollingLog)
+        if(log.index > _lastRollingLog && !(_lastRollingLog == 0 && !_lastRollingLogReceived && espMillis() < 60000))
         {
             _lastRollingLog = log.index;
             if (_saveLogEnabled) {
                 _preferences->putInt(preference_lock_log_num, _lastRollingLog);
             }
             serializeJson(entry, _buffer, _bufferSize);
-            _nukiPublisher->publishString(mqtt_topic_lock_log_rolling, _buffer, true);
+            _nukiPublisher->publishString(mqtt_topic_lock_log_rolling, _buffer, false);
             _nukiPublisher->publishInt(mqtt_topic_lock_log_rolling_last, log.index, true);
         }
     }
 
-    serializeJson(json, _buffer, _bufferSize);
-
-    if(latest)
-    {
-        _nukiPublisher->publishString(mqtt_topic_lock_log_latest, _buffer, true);
-    }
-    else
-    {
-        _nukiPublisher->publishString(mqtt_topic_lock_log, _buffer, true);
-    }
+    _nukiPublisher->publishJson(latest ? mqtt_topic_lock_log_latest : mqtt_topic_lock_log, json, _buffer, _bufferSize, true);
 
     if(authIndex > 0 || (_nukiOfficial->getOffConnected() && _nukiOfficial->hasAuthId()))
     {
         _nukiPublisher->publishUInt(mqtt_topic_lock_auth_id, getAuthId(), true);
         _nukiPublisher->publishString(mqtt_topic_lock_auth_name, getAuthName(), true);
     }
+}
+
+uint32_t NukiNetworkLock::getLastRollingLog() const
+{
+    return _lastRollingLog;
 }
 
 void NukiNetworkLock::clearAuthorizationInfo()
@@ -1024,12 +1030,16 @@ void NukiNetworkLock::publishKeypad(const std::list<NukiLock::KeypadEntry>& entr
 {
     bool publishCode = _preferences->getBool(preference_keypad_publish_code, false);
     bool topicPerEntry = _preferences->getBool(preference_keypad_topic_per_entry, false);
+    bool haByCodeId = _preferences->getBool(preference_keypad_ha_by_code_id, false);
+    std::vector<std::string> haSlots;
     uint index = 0;
     char uidString[20];
     itoa(_preferences->getUInt(preference_nuki_id_lock, 0), uidString, 16);
     String baseTopic = _preferences->getString(preference_mqtt_lock_path);
     baseTopic.concat("/lock");
-    JsonDocument json;
+    PsramJsonAllocator allocator;
+    JsonDocument json(&allocator);
+    json.to<JsonArray>();
 
     for(const auto& entry : entries)
     {
@@ -1039,48 +1049,15 @@ void NukiNetworkLock::publishKeypad(const std::list<NukiLock::KeypadEntry>& entr
         publishKeypadEntry(basePath, entry);
 
         auto jsonEntry = json.add<JsonVariant>();
-
-        jsonEntry["codeId"] = entry.codeId;
-
-        if(publishCode)
-        {
-            jsonEntry["code"] = entry.code;
-        }
-        jsonEntry["enabled"] = entry.enabled;
-        jsonEntry["name"] = entry.name;
-        _authEntries[jsonEntry["codeId"]] = jsonEntry["name"].as<String>();
-        char createdDT[20];
-        sprintf(createdDT, "%04d-%02d-%02d %02d:%02d:%02d", entry.dateCreatedYear, entry.dateCreatedMonth, entry.dateCreatedDay, entry.dateCreatedHour, entry.dateCreatedMin, entry.dateCreatedSec);
-        jsonEntry["dateCreated"] = createdDT;
-        jsonEntry["lockCount"] = entry.lockCount;
-        char lastActiveDT[20];
-        sprintf(lastActiveDT, "%04d-%02d-%02d %02d:%02d:%02d", entry.dateLastActiveYear, entry.dateLastActiveMonth, entry.dateLastActiveDay, entry.dateLastActiveHour, entry.dateLastActiveMin, entry.dateLastActiveSec);
-        jsonEntry["dateLastActive"] = lastActiveDT;
-        jsonEntry["timeLimited"] = entry.timeLimited;
-        char allowedFromDT[20];
-        sprintf(allowedFromDT, "%04d-%02d-%02d %02d:%02d:%02d", entry.allowedFromYear, entry.allowedFromMonth, entry.allowedFromDay, entry.allowedFromHour, entry.allowedFromMin, entry.allowedFromSec);
-        jsonEntry["allowedFrom"] = allowedFromDT;
-        char allowedUntilDT[20];
-        sprintf(allowedUntilDT, "%04d-%02d-%02d %02d:%02d:%02d", entry.allowedUntilYear, entry.allowedUntilMonth, entry.allowedUntilDay, entry.allowedUntilHour, entry.allowedUntilMin, entry.allowedUntilSec);
-        jsonEntry["allowedUntil"] = allowedUntilDT;
-
-        uint8_t allowedWeekdaysInt = entry.allowedWeekdays;
-        JsonArray weekdays = jsonEntry["allowedWeekdays"].to<JsonArray>();
-
-        NukiHelper::weekdaysToJsonArray(allowedWeekdaysInt, weekdays);
-
-        char allowedFromTimeT[5];
-        sprintf(allowedFromTimeT, "%02d:%02d", entry.allowedFromTimeHour, entry.allowedFromTimeMin);
-        jsonEntry["allowedFromTime"] = allowedFromTimeT;
-        char allowedUntilTimeT[5];
-        sprintf(allowedUntilTimeT, "%02d:%02d", entry.allowedUntilTimeHour, entry.allowedUntilTimeMin);
-        jsonEntry["allowedUntilTime"] = allowedUntilTimeT;
+        NukiJson::keypadEntry(entry, jsonEntry, publishCode);
 
         if(topicPerEntry)
         {
+            std::string slot = haByCodeId ? std::to_string(entry.codeId) : std::to_string(index);
+            haSlots.push_back(slot);
             basePath = mqtt_topic_keypad;
             basePath.concat("/codes/");
-            basePath.concat(std::to_string(index).c_str());
+            basePath.concat(slot.c_str());
             jsonEntry["name_ha"] = entry.name;
             jsonEntry["index"] = index;
             serializeJson(jsonEntry, _buffer, _bufferSize);
@@ -1092,7 +1069,7 @@ void NukiNetworkLock::publishKeypad(const std::list<NukiLock::KeypadEntry>& entr
             std::string baseCommand = std::string("{ \"action\": \"update\", \"codeId\": \"") + std::to_string(entry.codeId);
             std::string enaCommand = baseCommand + (char*)"\", \"enabled\": \"1\" }";
             std::string disCommand = baseCommand + (char*)"\", \"enabled\": \"0\" }";
-            std::string mqttDeviceName = std::string("keypad_") + std::to_string(index);
+            std::string mqttDeviceName = std::string("keypad_") + slot;
             std::string uidStringPostfix = std::string("_") + mqttDeviceName;
             char codeName[33];
             memcpy(codeName, entry.name, sizeof(entry.name));
@@ -1125,33 +1102,36 @@ void NukiNetworkLock::publishKeypad(const std::list<NukiLock::KeypadEntry>& entr
         ++index;
     }
 
-    serializeJson(json, _buffer, _bufferSize);
-    _nukiPublisher->publishString(mqtt_topic_keypad_json, _buffer, true);
+    _nukiPublisher->publishJson(mqtt_topic_keypad_json, json, _buffer, _bufferSize, true);
 
     if(!_disableNonJSON)
     {
-        while(index < maxKeypadCodeCount)
+        if(_clearNonJsonKeypad || index < _publishedKeypadCount)
         {
-            NukiLock::KeypadEntry entry;
-            memset(&entry, 0, sizeof(entry));
-            String basePath = mqtt_topic_keypad;
-            basePath.concat("/code_");
-            basePath.concat(std::to_string(index).c_str());
-            publishKeypadEntry(basePath, entry);
-
-            ++index;
-        }
-
-        if(!publishCode)
-        {
-            for(int i=0; i<maxKeypadCodeCount; i++)
+            _clearNonJsonKeypad = false;
+            while(index < maxKeypadCodeCount)
             {
-                String codeTopic = _mqttPath;
-                codeTopic.concat(mqtt_topic_keypad);
-                codeTopic.concat("/code_");
-                codeTopic.concat(std::to_string(i).c_str());
-                codeTopic.concat("/");
-                _network->removeTopic(codeTopic, "code");
+                NukiLock::KeypadEntry entry;
+                memset(&entry, 0, sizeof(entry));
+                String basePath = mqtt_topic_keypad;
+                basePath.concat("/code_");
+                basePath.concat(std::to_string(index).c_str());
+                publishKeypadEntry(basePath, entry);
+
+                ++index;
+            }
+
+            if(!publishCode)
+            {
+                for(int i=0; i<maxKeypadCodeCount; i++)
+                {
+                    String codeTopic = _mqttPath;
+                    codeTopic.concat(mqtt_topic_keypad);
+                    codeTopic.concat("/code_");
+                    codeTopic.concat(std::to_string(i).c_str());
+                    codeTopic.concat("/");
+                    _network->removeTopic(codeTopic, "code");
+                }
             }
         }
     }
@@ -1180,19 +1160,40 @@ void NukiNetworkLock::publishKeypad(const std::list<NukiLock::KeypadEntry>& entr
                 _network->removeTopic(codeTopic, "lockCount");
             }
         }
+    }
 
-        for(int j=entries.size(); j<maxKeypadCodeCount; j++)
+    if(topicPerEntry)
+    {
+        for(const auto& slot : _keypadHaSlots)
         {
-            String codesTopic = _mqttPath;
-            codesTopic.concat(mqtt_topic_keypad_codes);
-            codesTopic.concat("/");
-            String codeTopic = "code_";
-            codeTopic.concat(std::to_string(j).c_str());
-            _network->removeTopic(codesTopic, codeTopic);
-            std::string mqttDeviceName = std::string("keypad_") + std::to_string(j);
-            _network->removeHassTopic((char*)"switch", (char*)mqttDeviceName.c_str(), uidString);
+            if(std::find(haSlots.begin(), haSlots.end(), slot) == haSlots.end())
+            {
+                String codesTopic = _mqttPath;
+                codesTopic.concat(mqtt_topic_keypad_codes);
+                codesTopic.concat("/");
+                _network->removeTopic(codesTopic, slot.c_str());
+                std::string mqttDeviceName = std::string("keypad_") + slot;
+                _network->removeHassTopic((char*)"switch", (char*)mqttDeviceName.c_str(), uidString);
+            }
+        }
+        _keypadHaSlots = haSlots;
+
+        if(_clearKeypadSlotEntities || entries.size() < _publishedKeypadCount)
+        {
+            _clearKeypadSlotEntities = false;
+            for(int j = haByCodeId ? 0 : entries.size(); j<maxKeypadCodeCount; j++)
+            {
+                String codesTopic = _mqttPath;
+                codesTopic.concat(mqtt_topic_keypad_codes);
+                codesTopic.concat("/");
+                _network->removeTopic(codesTopic, (char*)std::to_string(j).c_str());
+                std::string mqttDeviceName = std::string("keypad_") + std::to_string(j);
+                _network->removeHassTopic((char*)"switch", (char*)mqttDeviceName.c_str(), uidString);
+            }
         }
     }
+
+    _publishedKeypadCount = entries.size();
 }
 
 void NukiNetworkLock::publishKeypadEntry(const String topic, NukiLock::KeypadEntry entry)
@@ -1233,70 +1234,13 @@ void NukiNetworkLock::publishTimeControl(const std::list<NukiLock::TimeControlEn
     itoa(_preferences->getUInt(preference_nuki_id_lock, 0), uidString, 16);
     String baseTopic = _preferences->getString(preference_mqtt_lock_path);
     baseTopic.concat("/lock");
-    JsonDocument json;
+    PsramJsonAllocator allocator;
+    JsonDocument json(&allocator);
 
     for(const auto& entry : timeControlEntries)
     {
         auto jsonEntry = json.add<JsonVariant>();
-
-        jsonEntry["entryId"] = entry.entryId;
-        jsonEntry["enabled"] = entry.enabled;
-        uint8_t weekdaysInt = entry.weekdays;
-        JsonArray weekdays = jsonEntry["weekdays"].to<JsonArray>();
-
-        while(weekdaysInt > 0)
-        {
-            if(weekdaysInt >= 64)
-            {
-                weekdays.add("mon");
-                weekdaysInt -= 64;
-                continue;
-            }
-            if(weekdaysInt >= 32)
-            {
-                weekdays.add("tue");
-                weekdaysInt -= 32;
-                continue;
-            }
-            if(weekdaysInt >= 16)
-            {
-                weekdays.add("wed");
-                weekdaysInt -= 16;
-                continue;
-            }
-            if(weekdaysInt >= 8)
-            {
-                weekdays.add("thu");
-                weekdaysInt -= 8;
-                continue;
-            }
-            if(weekdaysInt >= 4)
-            {
-                weekdays.add("fri");
-                weekdaysInt -= 4;
-                continue;
-            }
-            if(weekdaysInt >= 2)
-            {
-                weekdays.add("sat");
-                weekdaysInt -= 2;
-                continue;
-            }
-            if(weekdaysInt >= 1)
-            {
-                weekdays.add("sun");
-                weekdaysInt -= 1;
-                continue;
-            }
-        }
-
-        char timeT[5];
-        sprintf(timeT, "%02d:%02d", entry.timeHour, entry.timeMin);
-        jsonEntry["time"] = timeT;
-
-        memset(str, 0, sizeof(str));
-        NukiLock::lockactionToString(entry.lockAction, str);
-        jsonEntry["lockAction"] = str;
+        NukiJson::timeControlEntry(entry, jsonEntry, NukiLock::lockactionToString);
 
         if(topicPerEntry)
         {
@@ -1344,8 +1288,7 @@ void NukiNetworkLock::publishTimeControl(const std::list<NukiLock::TimeControlEn
         ++index;
     }
 
-    serializeJson(json, _buffer, _bufferSize);
-    _nukiPublisher->publishString(mqtt_topic_timecontrol_json, _buffer, true);
+    _nukiPublisher->publishJson(mqtt_topic_timecontrol_json, json, _buffer, _bufferSize, true);
 
     for(int j=timeControlEntries.size(); j<maxTimeControlEntryCount; j++)
     {
@@ -1360,100 +1303,31 @@ void NukiNetworkLock::publishTimeControl(const std::list<NukiLock::TimeControlEn
 
 void NukiNetworkLock::publishAuth(const std::list<NukiLock::AuthorizationEntry>& authEntries, uint maxAuthEntryCount)
 {
+    bool topicPerEntry = _preferences->getBool(preference_auth_topic_per_entry, false);
+    bool haByAuthId = _preferences->getBool(preference_auth_ha_by_auth_id, false);
+    std::vector<std::string> haSlots;
     uint index = 0;
     char str[50];
     char uidString[20];
     itoa(_preferences->getUInt(preference_nuki_id_lock, 0), uidString, 16);
     String baseTopic = _preferences->getString(preference_mqtt_lock_path);
     baseTopic.concat("/lock");
-    JsonDocument json;
+    PsramJsonAllocator allocator;
+    JsonDocument json(&allocator);
 
     for(const auto& entry : authEntries)
     {
         auto jsonEntry = json.add<JsonVariant>();
+        NukiJson::authEntry(entry, jsonEntry);
+        _authEntries[entry.authId] = jsonEntry["name"].as<String>();
 
-        jsonEntry["authId"] = entry.authId;
-        jsonEntry["idType"] = entry.idType;
-        jsonEntry["enabled"] = entry.enabled;
-        jsonEntry["name"] = entry.name;
-        _authEntries[jsonEntry["authId"]] = jsonEntry["name"].as<String>();
-        jsonEntry["remoteAllowed"] = entry.remoteAllowed;
-        char createdDT[20];
-        sprintf(createdDT, "%04d-%02d-%02d %02d:%02d:%02d", entry.createdYear, entry.createdMonth, entry.createdDay, entry.createdHour, entry.createdMinute, entry.createdSecond);
-        jsonEntry["dateCreated"] = createdDT;
-        jsonEntry["lockCount"] = entry.lockCount;
-        char lastActiveDT[20];
-        sprintf(lastActiveDT, "%04d-%02d-%02d %02d:%02d:%02d", entry.lastActYear, entry.lastActMonth, entry.lastActDay, entry.lastActHour, entry.lastActMinute, entry.lastActSecond);
-        jsonEntry["dateLastActive"] = lastActiveDT;
-        jsonEntry["timeLimited"] = entry.timeLimited;
-        char allowedFromDT[20];
-        sprintf(allowedFromDT, "%04d-%02d-%02d %02d:%02d:%02d", entry.allowedFromYear, entry.allowedFromMonth, entry.allowedFromDay, entry.allowedFromHour, entry.allowedFromMinute, entry.allowedFromSecond);
-        jsonEntry["allowedFrom"] = allowedFromDT;
-        char allowedUntilDT[20];
-        sprintf(allowedUntilDT, "%04d-%02d-%02d %02d:%02d:%02d", entry.allowedUntilYear, entry.allowedUntilMonth, entry.allowedUntilDay, entry.allowedUntilHour, entry.allowedUntilMinute, entry.allowedUntilSecond);
-        jsonEntry["allowedUntil"] = allowedUntilDT;
-
-        uint8_t allowedWeekdaysInt = entry.allowedWeekdays;
-        JsonArray weekdays = jsonEntry["allowedWeekdays"].to<JsonArray>();
-
-        while(allowedWeekdaysInt > 0)
+        if(topicPerEntry)
         {
-            if(allowedWeekdaysInt >= 64)
-            {
-                weekdays.add("mon");
-                allowedWeekdaysInt -= 64;
-                continue;
-            }
-            if(allowedWeekdaysInt >= 32)
-            {
-                weekdays.add("tue");
-                allowedWeekdaysInt -= 32;
-                continue;
-            }
-            if(allowedWeekdaysInt >= 16)
-            {
-                weekdays.add("wed");
-                allowedWeekdaysInt -= 16;
-                continue;
-            }
-            if(allowedWeekdaysInt >= 8)
-            {
-                weekdays.add("thu");
-                allowedWeekdaysInt -= 8;
-                continue;
-            }
-            if(allowedWeekdaysInt >= 4)
-            {
-                weekdays.add("fri");
-                allowedWeekdaysInt -= 4;
-                continue;
-            }
-            if(allowedWeekdaysInt >= 2)
-            {
-                weekdays.add("sat");
-                allowedWeekdaysInt -= 2;
-                continue;
-            }
-            if(allowedWeekdaysInt >= 1)
-            {
-                weekdays.add("sun");
-                allowedWeekdaysInt -= 1;
-                continue;
-            }
-        }
-
-        char allowedFromTimeT[5];
-        sprintf(allowedFromTimeT, "%02d:%02d", entry.allowedFromTimeHour, entry.allowedFromTimeMin);
-        jsonEntry["allowedFromTime"] = allowedFromTimeT;
-        char allowedUntilTimeT[5];
-        sprintf(allowedUntilTimeT, "%02d:%02d", entry.allowedUntilTimeHour, entry.allowedUntilTimeMin);
-        jsonEntry["allowedUntilTime"] = allowedUntilTimeT;
-
-        if(_preferences->getBool(preference_auth_topic_per_entry, false))
-        {
+            std::string slot = haByAuthId ? std::to_string(entry.authId) : std::to_string(index);
+            haSlots.push_back(slot);
             String basePath = mqtt_topic_auth;
             basePath.concat("/entries/");
-            basePath.concat(std::to_string(index).c_str());
+            basePath.concat(slot.c_str());
             jsonEntry["index"] = index;
             serializeJson(jsonEntry, _buffer, _bufferSize);
             _nukiPublisher->publishString(basePath.c_str(), _buffer, true);
@@ -1465,9 +1339,12 @@ void NukiNetworkLock::publishAuth(const std::list<NukiLock::AuthorizationEntry>&
             std::string baseCommand = std::string("{ \"action\": \"update\", \"authId\": \"") + std::to_string(entry.authId);
             std::string enaCommand = baseCommand + (char*)"\", \"enabled\": \"1\" }";
             std::string disCommand = baseCommand + (char*)"\", \"enabled\": \"0\" }";
-            std::string mqttDeviceName = std::string("auth_") + std::to_string(index);
+            std::string mqttDeviceName = std::string("auth_") + slot;
             std::string uidStringPostfix = std::string("_") + mqttDeviceName;
-            std::string displayName = std::string("Authorization - ") + std::to_string(entry.authId);
+            char authName[sizeof(entry.name) + 1];
+            memset(authName, 0, sizeof(authName));
+            memcpy(authName, entry.name, sizeof(entry.name));
+            std::string displayName = std::string("Authorization - ") + std::string(authName) + " - " + std::to_string(entry.authId);
 
             _network->publishHassTopic("switch",
                                        mqttDeviceName.c_str(),
@@ -1495,11 +1372,52 @@ void NukiNetworkLock::publishAuth(const std::list<NukiLock::AuthorizationEntry>&
         ++index;
     }
 
-    serializeJson(json, _buffer, _bufferSize);
-    _nukiPublisher->publishString(mqtt_topic_auth_json, _buffer, true);
+    _nukiPublisher->publishJson(mqtt_topic_auth_json, json, _buffer, _bufferSize, true);
 
-    for(int j=authEntries.size(); j<maxAuthEntryCount; j++)
+    if(topicPerEntry)
     {
+        for(const auto& slot : _authHaSlots)
+        {
+            bool stillThere = false;
+            for(const auto& current : haSlots)
+            {
+                if(current == slot)
+                {
+                    stillThere = true;
+                    break;
+                }
+            }
+            if(!stillThere)
+            {
+                String entriesTopic = _mqttPath;
+                entriesTopic.concat(mqtt_topic_auth_entries);
+                entriesTopic.concat("/");
+                _network->removeTopic(entriesTopic, slot.c_str());
+                std::string mqttDeviceName = std::string("auth_") + slot;
+                _network->removeHassTopic((char*)"switch", (char*)mqttDeviceName.c_str(), uidString);
+            }
+        }
+        _authHaSlots = haSlots;
+    }
+
+    // Remove list-position entries left over (all of them once after switching to ids)
+    uint firstStale = (haByAuthId && topicPerEntry) ? (_clearAuthSlotEntities ? 0 : maxAuthEntryCount) : authEntries.size();
+    _clearAuthSlotEntities = false;
+    for(int j=firstStale; j<maxAuthEntryCount; j++)
+    {
+        bool inUse = false;
+        for(const auto& current : haSlots)
+        {
+            if(current == std::to_string(j))
+            {
+                inUse = true;
+                break;
+            }
+        }
+        if(inUse)
+        {
+            continue;
+        }
         String entriesTopic = _mqttPath;
         entriesTopic.concat(mqtt_topic_auth_entries);
         entriesTopic.concat("/");
@@ -1511,6 +1429,7 @@ void NukiNetworkLock::publishAuth(const std::list<NukiLock::AuthorizationEntry>&
 
 void NukiNetworkLock::publishConfigCommandResult(const char* result)
 {
+    recordCommandResult(result);
     _nukiPublisher->publishString(mqtt_topic_config_action_command_result, result, true);
 }
 
@@ -1525,16 +1444,35 @@ void NukiNetworkLock::publishKeypadCommandResult(const char* result)
 
 void NukiNetworkLock::publishKeypadJsonCommandResult(const char* result)
 {
+    recordCommandResult(result);
     _nukiPublisher->publishString(mqtt_topic_keypad_json_command_result, result, true);
 }
 
 void NukiNetworkLock::publishTimeControlCommandResult(const char* result)
 {
+    recordCommandResult(result);
     _nukiPublisher->publishString(mqtt_topic_timecontrol_command_result, result, true);
+}
+
+void NukiNetworkLock::recordCommandResult(const char* result)
+{
+    _lastCommandResult = result;
+    ++_commandResultCounter;
+}
+
+const String& NukiNetworkLock::lastCommandResult() const
+{
+    return _lastCommandResult;
+}
+
+uint32_t NukiNetworkLock::commandResultCounter() const
+{
+    return _commandResultCounter;
 }
 
 void NukiNetworkLock::publishAuthCommandResult(const char* result)
 {
+    recordCommandResult(result);
     _nukiPublisher->publishString(mqtt_topic_auth_command_result, result, true);
 }
 
@@ -1591,35 +1529,14 @@ void NukiNetworkLock::setAuthCommandReceivedCallback(void (*authCommandReceivedR
 
 void NukiNetworkLock::buildMqttPath(const char* path, char* outPath)
 {
-    int offset = 0;
-    char inPath[181] = {0};
-
-    memcpy(inPath, _mqttPath, sizeof(_mqttPath));
-
-    for(const char& c : inPath)
-    {
-        if(c == 0x00)
-        {
-            break;
-        }
-        outPath[offset] = c;
-        ++offset;
-    }
-    int i=0;
-    while(outPath[i] != 0x00)
-    {
-        outPath[offset] = path[i];
-        ++i;
-        ++offset;
-    }
-    outPath[i+1] = 0x00;
+    strcpy(outPath, _mqttPath);
+    strcat(outPath, path);
 }
 
 const bool NukiNetworkLock::comparePrefixedPath(const char *fullPath, const char *subPath)
 {
-    char prefixedPath[500];
-    buildMqttPath(subPath, prefixedPath);
-    return strcmp(fullPath, prefixedPath) == 0;
+    const size_t prefixLength = strlen(_mqttPath);
+    return strncmp(fullPath, _mqttPath, prefixLength) == 0 && strcmp(fullPath + prefixLength, subPath) == 0;
 }
 
 void NukiNetworkLock::publishOffAction(const int value)
@@ -1651,6 +1568,11 @@ const uint8_t NukiNetworkLock::queryCommands()
     return qc;
 }
 
+bool NukiNetworkLock::hassRefreshRequested()
+{
+    return _network->takeHassRefresh(1);
+}
+
 void NukiNetworkLock::setupHASS(int type, uint32_t nukiId, char* nukiName, const char* firmwareVersion, const char* hardwareVersion, bool hasDoorSensor, bool hasKeypad)
 {
     _network->setupHASS(type, nukiId, nukiName, firmwareVersion, hardwareVersion, hasDoorSensor, hasKeypad);
@@ -1668,7 +1590,7 @@ const uint32_t NukiNetworkLock::getAuthId() const
 
 const char* NukiNetworkLock::getAuthName()
 {
-    if(_nukiOfficial->getOffConnected() && _nukiOfficial->hasAuthId())
+    if(_nukiOfficial->getOffConnected() && _nukiOfficial->hasAuthId() && _authEntries.count(getAuthId()) > 0)
     {
         return _authEntries[getAuthId()].c_str();
     }

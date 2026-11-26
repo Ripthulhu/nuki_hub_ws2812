@@ -17,7 +17,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           submodules: recursive
@@ -110,7 +110,7 @@ jobs:
           chmod a+x ${FILES}/flash.sh
 
       - name: Upload Artifact ${{ matrix.board }}-${{ matrix.build }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ format('{0}-{1}-assets', env.VARIANT, matrix.build) }}
           path: ${{ matrix.build }}/${{ env.VARIANT }}
@@ -122,11 +122,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Git Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: binary
       - name: Git Checkout master
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: master
           path: master
@@ -140,7 +140,7 @@ jobs:
           git branch -M binary
           git rm --cached --ignore-unmatch -r *
       - name: Download release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release
           pattern: '*-release-assets'
@@ -162,7 +162,7 @@ jobs:
           touch ota/beta/empty
           touch ota/master/empty
       - name: Commit binaries to binary
-        uses: stefanzweifel/git-auto-commit-action@v5
+        uses: stefanzweifel/git-auto-commit-action@v7
         with:
           commit_message: "Update binaries"
           file_pattern: 'ota/* ota/master/* ota/beta/*'

@@ -9,22 +9,22 @@ Feature source is committed directly on `ws2812-status-led`. GitHub Actions
 builds it directly. **Do not apply `patches/ws2812-status-led/*.patch`**:
 001-022 are historical records for the 9.15 base, already present in the sources.
 
-The 2026-09-30 merge incorporates upstream 9.18 at
-`e0aa97aab3974835d6f7b9d113cfaef9a28f8d2e`, 39 commits after the original
-`f7c080fa902b10f8224a548e3e1ea8486c83f0af` base. Its BLE submodule is pinned to
-`a576a19b1bde0c9f8a4b4cb070756ba07b148163`.
+The fork includes upstream release 10.00 at
+`574eb27d1e1a0c2eae5b46ea865d5193a2b111bf`, including 95 upstream commits
+since the 9.18 merge. The release pins NukiBleEsp32 to
+`f22172efebef982e3cb3ef7733c42d6478b8846d`.
 
 Remotes:
 - `origin`: https://github.com/Ripthulhu/nuki_hub_ws2812.git
 - `upstream`: https://github.com/technyon/nuki_hub.git
 
 Keep the fork's master aligned with upstream. From a clean working tree, merge
-updates into the feature branch without rewriting published history:
+the desired upstream release tag into the feature branch:
 
 ```sh
 git switch ws2812-status-led
-git fetch upstream
-git merge --no-ff upstream/master
+git fetch upstream --tags
+git merge --no-ff 10.00
 git submodule update --init --recursive
 python3 test/check_fork.py
 python3 test/check_gpio_runtime.py
@@ -39,7 +39,7 @@ Windows run these host checks with Python inside WSL.
 ## Saved Settings Compatibility
 
 GPIO IDs 0-27 retain their meanings: Ws2812Data stays 26 and Ssd1306I2c stays 27.
-Upstream's new door-sensor roles use 28-31 in this fork. Stock upstream 9.18
+The door-sensor roles use 28-31 in this fork. Stock upstream
 configuration exports use different IDs for those new roles; do not blindly
 import their GPIO assignments. The retired fast-rainbow effect keeps its ID reserved.
 
@@ -111,6 +111,8 @@ flash does not enlarge the existing OTA slots automatically.
 
 Generated output and local tool environments stay uncommitted. Use this fork's
 artifacts: stock upstream OTA download links do not include the custom features.
+For a manual upgrade from 9.18, upload the fork's 10.00 updater first. When its
+update page appears, upload the fork's 10.00 main image.
 
 ## GitHub Actions
 

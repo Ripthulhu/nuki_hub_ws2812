@@ -6,6 +6,8 @@
 #include "esp_http_client.h"
 #include "esp_https_ota.h"
 #include "esp_task_wdt.h"
+#include <freertos/queue.h>
+#include <atomic>
 #ifdef CONFIG_HEAP_TASK_TRACKING
 #include "esp_heap_task_info.h"
 #include "esp_heap_caps.h"
@@ -41,14 +43,19 @@ bool nuki_hub_https_server_enabled = false;
 #include "NukiNetworkLock.h"
 #include "NukiOpenerWrapper.h"
 #include "Gpio.h"
-#include "Gpio.h"
 #include "CharBuffer.h"
 #include "NukiDeviceId.h"
 #include "WebCfgServer.h"
+#ifndef NUKI_HUB_UPDATER
+#include "BridgeApi.h"
+#endif
 #include "Logger.h"
 #include "PreferencesKeys.h"
 #include "RestartReason.h"
 #include "EspMillis.h"
+#include "util/PsramInit.h"
+#include "util/LowMemory.h"
+#include "RuntimeLog.h"
 #include "NimBLEDevice.h"
 #include "BlePresence.h"
 #include <new>
@@ -87,6 +94,8 @@ int64_t restartTs = (pow(2,63) - (5 * 1000 * 60000)) / 1000;
 #include "../../src/RestartReason.h"
 #include "../../src/NukiNetwork.h"
 #include "../../src/EspMillis.h"
+#include "../../src/util/PsramInit.h"
+#include "../../src/util/LowMemory.h"
 #include "../../src/ImportExport.h"
 
 int64_t restartTs = 10 * 60 * 1000;
@@ -99,23 +108,31 @@ PsychicHttpServer* psychicServer = nullptr;
 PsychicHttpServer* psychicServerRedirect = nullptr;
 PsychicHttpsServer* psychicSSLServer = nullptr;
 PsychicWebSocketHandler* websocketHandler = nullptr;
+QueueHandle_t wsMessages = nullptr;
+std::atomic<uint8_t> webSerialClientCount{0};
 
 NukiNetwork* network = nullptr;
 WebCfgServer* webCfgServer = nullptr;
 WebCfgServer* webCfgServerSSL = nullptr;
+#ifndef NUKI_HUB_UPDATER
+BridgeApi* bridgeApi = nullptr;
+#endif
 Preferences* preferences = nullptr;
 ImportExport* importExport = nullptr;
 
-RTC_NOINIT_ATTR int espRunning;
-RTC_NOINIT_ATTR int restartReason;
-RTC_NOINIT_ATTR uint64_t restartReasonValidDetect;
-RTC_NOINIT_ATTR bool rebuildGpioRequested;
-RTC_NOINIT_ATTR uint64_t bootloopValidDetect;
-RTC_NOINIT_ATTR int8_t bootloopCounter;
-RTC_NOINIT_ATTR bool forceEnableWebServer;
-RTC_NOINIT_ATTR bool disableNetwork;
-RTC_NOINIT_ATTR bool wifiFallback;
-RTC_NOINIT_ATTR bool ethCriticalFailure;
+// One RTC object with a fixed layout, see RtcState.h. The names below are
+// aliases for its fields so the rest of the code is unchanged.
+RTC_NOINIT_ATTR RtcNoInitState rtcState;
+int& espRunning = rtcState.espRunning;
+int& restartReason = rtcState.restartReason;
+uint64_t& restartReasonValidDetect = rtcState.restartReasonValidDetect;
+bool& rebuildGpioRequested = rtcState.rebuildGpioRequested;
+uint64_t& bootloopValidDetect = rtcState.bootloopValidDetect;
+int8_t& bootloopCounter = rtcState.bootloopCounter;
+bool& forceEnableWebServer = rtcState.forceEnableWebServer;
+bool& disableNetwork = rtcState.disableNetwork;
+bool& wifiFallback = rtcState.wifiFallback;
+bool& ethCriticalFailure = rtcState.ethCriticalFailure;
 
 bool coredumpPrinted = true;
 bool timeSynced = false;
@@ -125,6 +142,9 @@ bool lockStarted = false;
 bool openerStarted = false;
 bool bleScannerStarted = false;
 bool webSerialEnabled = false;
+#define EMC_LOG_LINE_LEN 160
+#define EMC_LOG_QUEUE_LEN 32
+QueueHandle_t emcLogQueue = nullptr;
 bool forceHostedUpdate = false;
 uint8_t partitionType = -1;
 
@@ -578,7 +598,7 @@ void listDir(fs::FS &fs, const char *dirname, uint8_t levels)
             Serial.println(file.size());
         }
 
-        if (file.size() > (int)(SPIFFS.totalBytes() * 0.4))
+        if (file.size() > (int)(SPIFFS.totalBytes() * 0.4) && strcmp(file.name(), "coredump.hex") != 0)
         {
             SPIFFS.remove((String)"/" + file.name());
         }
@@ -593,12 +613,11 @@ void cbSyncTime(struct timeval *tv)
     timeSynced = true;
 }
 
-#ifndef NUKI_HUB_UPDATER
 void startWebServer()
 {
     bool failed = true;
 
-    webSerialEnabled = preferences->getBool(preference_webserial_enabled, false);
+    webSerialEnabled = preferences->getBool(preference_webserial_enabled, false) && !lowMemoryMode();
 
     if (!nuki_hub_https_server_enabled)
     {
@@ -621,9 +640,9 @@ void startWebServer()
             {
                 Log->println("Reading http_ssl.crt");
                 size_t filesize = file.size();
-                char cert[filesize + 1];
+                char* cert = new char[filesize + 1];
 
-                file.read((uint8_t *)cert, sizeof(cert));
+                file.read((uint8_t *)cert, filesize);
                 file.close();
                 cert[filesize] = '\0';
 
@@ -636,9 +655,9 @@ void startWebServer()
                 {
                     Log->println("Reading http_ssl.key");
                     size_t filesize2 = file2.size();
-                    char key[filesize2 + 1];
+                    char* key = new char[filesize2 + 1];
 
-                    file2.read((uint8_t *)key, sizeof(key));
+                    file2.read((uint8_t *)key, filesize2);
                     file2.close();
                     key[filesize2] = '\0';
 
@@ -658,11 +677,25 @@ void startWebServer()
                     });
                     psychicServerRedirect->begin();
                     psychicSSLServer = new PsychicHttpsServer;
-                    psychicSSLServer->ssl_config.httpd.max_open_sockets = 8;
+                    psychicSSLServer->ssl_config.httpd.max_open_sockets = lowMemoryMode() ? LOW_MEMORY_HTTPS_MAX_SOCKETS : 8;
                     psychicSSLServer->setCertificate(cert, key);
                     psychicSSLServer->config.stack_size = HTTPD_TASK_SIZE;
+#ifndef NUKI_HUB_UPDATER
                     webCfgServerSSL = new WebCfgServer(nuki, nukiOpener, network, gpio, preferences, network->networkDeviceType() == NetworkDeviceType::WiFi, partitionType, psychicSSLServer, importExport);
+#else
+                    webCfgServerSSL = new WebCfgServer(network, preferences, network->networkDeviceType() == NetworkDeviceType::WiFi, partitionType, psychicSSLServer, importExport);
+#endif
                     webCfgServerSSL->initialize();
+                    if(preferences->getBool(preference_bridge_api_enabled, false) && !lowMemoryMode())
+                    {
+#ifndef NUKI_HUB_UPDATER
+                    if(preferences->getBool(preference_bridge_api_enabled, false))
+                    {
+                        bridgeApi = new BridgeApi(nuki, nukiOpener, network, networkLock, networkOpener, preferences, importExport);
+                        bridgeApi->initialize(psychicSSLServer);
+                    }
+#endif
+                    }
                     psychicSSLServer->onNotFound([](PsychicRequest* request, PsychicResponse* response)
                     {
                         return response->redirect("/");
@@ -679,8 +712,19 @@ void startWebServer()
     {
         psychicServer = new PsychicHttpServer;
         psychicServer->config.stack_size = HTTPD_TASK_SIZE;
+#ifndef NUKI_HUB_UPDATER
         webCfgServer = new WebCfgServer(nuki, nukiOpener, network, gpio, preferences, network->networkDeviceType() == NetworkDeviceType::WiFi, partitionType, psychicServer, importExport);
+#else
+        webCfgServer = new WebCfgServer(network, preferences, network->networkDeviceType() == NetworkDeviceType::WiFi, partitionType, psychicServer, importExport);
+#endif
         webCfgServer->initialize();
+#ifndef NUKI_HUB_UPDATER
+        if(preferences->getBool(preference_bridge_api_enabled, false) && !lowMemoryMode())
+        {
+            bridgeApi = new BridgeApi(nuki, nukiOpener, network, networkLock, networkOpener, preferences, importExport);
+            bridgeApi->initialize(psychicServer);
+        }
+#endif
         psychicServer->onNotFound([](PsychicRequest* request, PsychicResponse* response)
         {
             return response->redirect("/");
@@ -690,6 +734,7 @@ void startWebServer()
     }
 }
 
+#ifndef NUKI_HUB_UPDATER
 void startNuki(bool lock)
 {
     if (lock)
@@ -896,7 +941,13 @@ void restartServices(bool reconnect)
 
 void initNetworkTask(const bool& connected, const bool& firstRun)
 {
-    if(!connected || !firstRun) return;
+    static bool initialised = false;
+    (void) firstRun;
+    if(!connected || initialised)
+    {
+        return;
+    }
+    initialised = true;
 
 #if !defined(NUKI_HUB_UPDATER) && (defined(CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE) || defined(CONFIG_ESP_WIFI_REMOTE_ENABLED))
     //if (hostedHasUpdate() || forceHostedUpdate)
@@ -950,12 +1001,32 @@ void initNetworkTask(const bool& connected, const bool& firstRun)
     setReroute();
 }
 
+void drainMqttClientLog()
+{
+    if(emcLogQueue == nullptr)
+    {
+        return;
+    }
+    char item[EMC_LOG_LINE_LEN];
+    int drained = 0;
+    while(drained < EMC_LOG_QUEUE_LEN && xQueueReceive(emcLogQueue, item, 0) == pdTRUE)
+    {
+        Log->println(item);
+        drained++;
+    }
+}
+
 void updateWebSerial(const bool& connected)
 {
 #ifndef NUKI_HUB_UPDATER
-    if(connected && webSerialEnabled && (webSSLStarted || webStarted))
+    if(webSerialEnabled && (webSSLStarted || webStarted))
     {
-        webCfgServerSSL->updateWebSerial();
+        // Only one of the two servers exists: webCfgServerSSL is null on plain HTTP.
+        WebCfgServer* activeServer = webSSLStarted ? webCfgServerSSL : webCfgServer;
+        if(activeServer != nullptr)
+        {
+            activeServer->updateWebSerial();
+        }
         espDelayAck(50);
     }
 #endif
@@ -1045,7 +1116,16 @@ void processNetworkTask(const bool& firstRun)
         return;
     }
 
+    drainMqttClientLog();
+    if(mqttLogger != nullptr)
+    {
+        mqttLogger->flushBacklog();
+    }
     updateWebSerial(connected);
+    if(connected && bridgeApi != nullptr)
+    {
+        bridgeApi->update();
+    }
     updateNukiNetwork(connected);
     if(blePresence != nullptr && network->mqttConnectionState() == 2)
         blePresence->publish(*network->device());
@@ -1070,6 +1150,7 @@ void networkTask(void *pvParameters)
         if(gpio != nullptr) gpio->update();
 #endif
 
+        rtcState.currentUptimeMinutes = espMillis() / 60000;
         if(espMillis() - networkLoopTs > 120000)
         {
             Log->println("networkTask is running");
@@ -1514,14 +1595,7 @@ void logCoreDump()
 
 void setup()
 {
-#if defined(CONFIG_SOC_SPIRAM_SUPPORTED) && defined(CONFIG_SPIRAM)
-#ifndef FORCE_NUKI_HUB_HTTPS_SERVER
-    if(esp_psram_get_size() <= 0)
-    {
-        nuki_hub_https_server_enabled = false;
-    }
-#endif
-#endif
+    psramLateInit();
 
     //Set Log level to error for all TAGS
     esp_log_level_set("*", ESP_LOG_ERROR);
@@ -1530,6 +1604,16 @@ void setup()
     //Start Serial and setup Log class
     Serial.begin(115200);
     Log = &Serial;
+
+    if(psramInitState() == PsramInitState::InitialisedLate)
+    {
+        Log->println("PSRAM was not available at boot and was initialised late");
+    }
+    else if(psramInitState() == PsramInitState::Failed)
+    {
+        Log->print("PSRAM is configured but could not be initialised: ");
+        Log->println(esp_err_to_name(psramLateInitError()));
+    }
 
 #if !defined(NUKI_HUB_UPDATER) && !defined(CONFIG_IDF_TARGET_ESP32C5)
     stdout = funopen(NULL, NULL, &write_fn, NULL, NULL);
@@ -1542,7 +1626,29 @@ void setup()
     preferences = new Preferences();
     preferences->begin("nukihub", false);
     initPreferences(preferences);
+    applyLowMemoryLimits(preferences);
+
+#if !defined(NUKI_HUB_UPDATER)
+    emcLogEnabled = preferences->getBool(preference_debug_mqtt_client, false);
+    if(emcLogEnabled)
+    {
+        emcLogQueue = xQueueCreate(EMC_LOG_QUEUE_LEN, EMC_LOG_LINE_LEN);
+        emcLogHandler = [](const char* line)
+        {
+            if(emcLogQueue == nullptr)
+            {
+                return;
+            }
+            char item[EMC_LOG_LINE_LEN];
+            strncpy(item, line, sizeof(item) - 1);
+            item[sizeof(item) - 1] = '\0';
+            xQueueSend(emcLogQueue, item, 0);
+        };
+    }
+#endif
+
     initializeRestartReason();
+    recordRestartHistory();
 
     if(esp_reset_reason() == esp_reset_reason_t::ESP_RST_PANIC ||
             esp_reset_reason() == esp_reset_reason_t::ESP_RST_INT_WDT ||
@@ -1562,9 +1668,9 @@ void setup()
     partitionType = checkPartition();
 
     //default disableNetwork RTC_ATTR to false on power-on
-    if(espRunning != 1)
+    if(espRunning != RTC_STATE_RUNNING_DETECT)
     {
-        espRunning = 1;
+        espRunning = RTC_STATE_RUNNING_DETECT;
         forceEnableWebServer = false;
         disableNetwork = false;
         wifiFallback = false;
@@ -1603,96 +1709,7 @@ void setup()
 
     if(!doOta)
     {
-        bool failed = true;
-
-        if (!nuki_hub_https_server_enabled)
-        {
-            Log->println("Not running on HTTPS server enabled device");
-        }
-        else
-        {
-            if (!SPIFFS.begin(true))
-            {
-                Log->println("SPIFFS Mount Failed");
-            }
-            else
-            {
-                File file = SPIFFS.open("/http_ssl.crt");
-                if (!file || file.isDirectory())
-                {
-                    Log->println("http_ssl.crt not found");
-                }
-                else
-                {
-                    Log->println("Reading http_ssl.crt");
-                    size_t filesize = file.size();
-                    char cert[filesize + 1];
-
-                    file.read((uint8_t *)cert, sizeof(cert));
-                    file.close();
-                    cert[filesize] = '\0';
-
-                    File file2 = SPIFFS.open("/http_ssl.key");
-                    if (!file2 || file2.isDirectory())
-                    {
-                        Log->println("http_ssl.key not found");
-                    }
-                    else
-                    {
-                        Log->println("Reading http_ssl.key");
-                        size_t filesize2 = file2.size();
-                        char key[filesize2 + 1];
-
-                        file2.read((uint8_t *)key, sizeof(key));
-                        file2.close();
-                        key[filesize2] = '\0';
-
-                        psychicServer = new PsychicHttpServer();
-                        psychicServer->config.ctrl_port = 20424;
-                        psychicServer->onNotFound([](PsychicRequest* request, PsychicResponse* response)
-                        {
-                            String url = "https://" + request->host() + request->url();
-                            if (preferences->getString(preference_https_fqdn, "") != "")
-                            {
-                                url = "https://" + preferences->getString(preference_https_fqdn) + request->url();
-                            }
-
-                            response->setCode(301);
-                            response->addHeader("Cache-Control", "no-cache");
-                            return response->redirect(url.c_str());
-                        });
-                        psychicServer->begin();
-                        psychicSSLServer = new PsychicHttpsServer;
-                        psychicSSLServer->ssl_config.httpd.max_open_sockets = 8;
-                        psychicSSLServer->setCertificate(cert, key);
-                        psychicSSLServer->config.stack_size = HTTPD_TASK_SIZE;
-                        webCfgServerSSL = new WebCfgServer(network, preferences, network->networkDeviceType() == NetworkDeviceType::WiFi, partitionType, psychicSSLServer, importExport);
-                        webCfgServerSSL->initialize();
-                        psychicSSLServer->onNotFound([](PsychicRequest* request, PsychicResponse* response)
-                        {
-                            return response->redirect("/");
-                        });
-                        psychicSSLServer->begin();
-                        webSSLStarted = true;
-                        failed = false;
-                    }
-                }
-            }
-        }
-
-        if (failed)
-        {
-            psychicServer = new PsychicHttpServer;
-            psychicServer->config.stack_size = HTTPD_TASK_SIZE;
-            webCfgServer = new WebCfgServer(network, preferences, network->networkDeviceType() == NetworkDeviceType::WiFi, partitionType, psychicServer, importExport);
-            webCfgServer->initialize();
-            psychicServer->onNotFound([](PsychicRequest* request, PsychicResponse* response)
-            {
-                return response->redirect("/");
-            });
-            psychicServer->begin();
-            webStarted = true;
-        }
+        startWebServer();
     }
 #else
     bootloopDetection();

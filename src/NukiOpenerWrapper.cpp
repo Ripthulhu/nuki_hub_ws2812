@@ -1,4 +1,5 @@
 #include "NukiOpenerWrapper.h"
+#include "UpdateRequest.h"
 #include "PreferencesKeys.h"
 #include "MqttTopics.h"
 #include "Logger.h"
@@ -15,7 +16,6 @@
 #include <stdio.h>
 
 NukiOpenerWrapper* nukiOpenerInst;
-Preferences* nukiOpenerPreferences = nullptr;
 
 NukiOpenerWrapper::NukiOpenerWrapper(const std::string& deviceName, NukiDeviceId* deviceId, BleScanner::Scanner* scanner, NukiNetworkOpener* network, Gpio* gpio, Preferences* preferences, char* buffer, size_t bufferSize)
     : _deviceName(deviceName),
@@ -49,15 +49,14 @@ NukiOpenerWrapper::NukiOpenerWrapper(const std::string& deviceName, NukiDeviceId
     _gpio->addCallback(NukiOpenerWrapper::gpioActionCallback);
 }
 
-
 NukiOpenerWrapper::~NukiOpenerWrapper()
 {
     _bleScanner = nullptr;
 }
 
-
 void NukiOpenerWrapper::initialize()
 {
+    _commandQueue = xQueueCreate(NUKI_COMMAND_QUEUE_SIZE, sizeof(NukiQueuedCommand));
     _nukiOpener.setDebugConnect(_preferences->getBool(preference_debug_connect, false));
     _nukiOpener.setDebugCommunication(_preferences->getBool(preference_debug_communication, false));
     _nukiOpener.setDebugReadableData(_preferences->getBool(preference_debug_readable_data, false));
@@ -68,7 +67,7 @@ void NukiOpenerWrapper::initialize()
     _nukiOpener.initialize();
     _nukiOpener.registerBleScanner(_bleScanner);
     _nukiOpener.setEventHandler(this);
-    _nukiOpener.setConnectTimeout(2);
+    _nukiOpener.setConnectTimeout(3);
     _nukiOpener.setDisconnectTimeout(2000);
     _nukiOpener.setGeneralTimeout(_preferences->getInt(preference_ble_general_timeout, 10000));
     _nukiOpener.setCommandTimeout(_preferences->getInt(preference_ble_command_timeout, 3000));
@@ -84,7 +83,7 @@ void NukiOpenerWrapper::readSettings()
 {
     esp_power_level_t powerLevel;
 
-    int pwrLvl = _preferences->getInt(preference_ble_tx_power, 0);
+    int pwrLvl = _preferences->getInt(preference_ble_tx_power, 9);
 
     if(pwrLvl >= 9)
     {
@@ -119,11 +118,11 @@ void NukiOpenerWrapper::readSettings()
     }
     else if(pwrLvl >= 3)
     {
-        powerLevel = ESP_PWR_LVL_P6;
+        powerLevel = ESP_PWR_LVL_P3;
     }
     else if(pwrLvl >= 0)
     {
-        powerLevel = ESP_PWR_LVL_P3;
+        powerLevel = ESP_PWR_LVL_N0;
     }
     else if(pwrLvl >= -3)
     {
@@ -137,7 +136,7 @@ void NukiOpenerWrapper::readSettings()
     {
         powerLevel = ESP_PWR_LVL_N9;
     }
-    else if(pwrLvl >= -12)
+    else
     {
         powerLevel = ESP_PWR_LVL_N12;
     }
@@ -163,6 +162,7 @@ void NukiOpenerWrapper::readSettings()
     _forceKeypad = _preferences->getBool(preference_opener_force_keypad, false);
     _forceId = _preferences->getBool(preference_opener_force_id, false);
 
+    _preferences->getBytes(preference_acl, &_aclPrefs, sizeof(_aclPrefs));
     _preferences->getBytes(preference_conf_opener_basic_acl, &_basicOpenerConfigAclPrefs, sizeof(_basicOpenerConfigAclPrefs));
     _preferences->getBytes(preference_conf_opener_advanced_acl, &_advancedOpenerConfigAclPrefs, sizeof(_advancedOpenerConfigAclPrefs));
 
@@ -344,8 +344,7 @@ void NukiOpenerWrapper::checkQueries(const int64_t& ts, const uint8_t& queryComm
     }
     if(_preferences->getBool(preference_update_time, false) && ts > (120 * 1000) && ts > _nextTimeUpdateTs)
     {
-        _nextTimeUpdateTs = ts + (12 * 60 * 60 * 1000);
-        updateTime();
+        _nextTimeUpdateTs = ts + (updateTime() ? (12 * 60 * 60 * 1000) : 60000);
     }
     if(_waitTimeControlUpdateTs != 0 && ts > _waitTimeControlUpdateTs)
     {
@@ -357,8 +356,13 @@ void NukiOpenerWrapper::checkQueries(const int64_t& ts, const uint8_t& queryComm
         _waitAuthUpdateTs = 0;
         updateAuth(true);
     }
+    if(_hassEnabled && _hassSetupCompleted && _network->hassRefreshRequested())
+    {
+        _hassSetupCompleted = false;
+    }
     if(_hassEnabled && _nukiConfigValid && _nukiAdvancedConfigValid && !_hassSetupCompleted)
     {
+        _network->hassRefreshRequested();
         _network->setupHASS(2, _nukiConfig.nukiId, (char*)_nukiConfig.name, _firmwareVersion.c_str(), _hardwareVersion.c_str(), false, hasKeypad());
         _hassSetupCompleted = true;
     }
@@ -375,8 +379,15 @@ void NukiOpenerWrapper::checkQueries(const int64_t& ts, const uint8_t& queryComm
     }
     if(hasKeypad() && _keypadEnabled && (_nextKeypadUpdateTs == 0 || ts > _nextKeypadUpdateTs || (queryCommands & QUERY_COMMAND_KEYPAD) > 0))
     {
-        _nextKeypadUpdateTs = ts + _intervalKeypad * 1000;
-        updateKeypad(false);
+        if(hasQueuedCommands())
+        {
+            _nextKeypadUpdateTs = ts + 3000;
+        }
+        else
+        {
+            _nextKeypadUpdateTs = ts + _intervalKeypad * 1000;
+            updateKeypad(false);
+        }
     }
 }
 
@@ -396,8 +407,40 @@ void NukiOpenerWrapper::update()
     checkRestartByBeacon(ts);
     _nukiOpener.updateConnectionState();
     checkLockAction(ts);
+    processCommandQueue();
+    if(_keypadCacheDirty && ts > _nextCachePublishTs)
+    {
+        _keypadCacheDirty = false;
+        _nextCachePublishTs = ts + 2000;
+        publishKeypadCache();
+    }
 
-    if(_statusUpdated || _nextLockStateUpdateTs == 0 || ts >= _nextLockStateUpdateTs || (queryCommands & QUERY_COMMAND_LOCKSTATE) > 0)
+    if(_requestedUpdates != 0)
+    {
+        uint8_t requested = _requestedUpdates;
+        _requestedUpdates = 0;
+        if((requested & UPDATE_REQUEST_LOCKSTATE) > 0)
+        {
+            _nextLockStateUpdateTs = 0;
+        }
+        if((requested & UPDATE_REQUEST_CONFIG) > 0)
+        {
+            _nextConfigUpdateTs = 0;
+        }
+        if((requested & UPDATE_REQUEST_KEYPAD) > 0)
+        {
+            _nextKeypadUpdateTs = 0;
+        }
+        if((requested & UPDATE_REQUEST_TIMECONTROL) > 0)
+        {
+            updateTimeControl(false);
+        }
+        if((requested & UPDATE_REQUEST_AUTH) > 0)
+        {
+            updateAuth(false);
+        }
+    }
+    if((_statusUpdated && ts >= _nextStatusPollTs) || _nextLockStateUpdateTs == 0 || ts >= _nextLockStateUpdateTs || (queryCommands & QUERY_COMMAND_LOCKSTATE) > 0)
     {
         _nextLockStateUpdateTs = ts + _intervalLockstate * 1000;
         _statusUpdated = updateKeyTurnerState();
@@ -405,7 +448,7 @@ void NukiOpenerWrapper::update()
 
         if(_statusUpdated)
         {
-            espDelayAck(500);
+            _nextStatusPollTs = ts + 4000;
         }
     }
     if(_network->mqttConnectionState() == 2)
@@ -425,7 +468,6 @@ void NukiOpenerWrapper::update()
 
     memcpy(&_lastKeyTurnerState, &_keyTurnerState, sizeof(NukiOpener::OpenerState));
 }
-
 
 void NukiOpenerWrapper::electricStrikeActuation()
 {
@@ -506,6 +548,11 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
         return _nukiOpener.requestOpenerState(&_keyTurnerState);
     });
 
+    if(result == Nuki::CmdResult::Success)
+    {
+        _lastStateQueryOkTs = espMillis();
+    }
+
     char resultStr[15];
     memset(&resultStr, 0, sizeof(resultStr));
     NukiOpener::cmdResultToString(result, resultStr);
@@ -526,8 +573,12 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
         else
         {
             _nextLockStateUpdateTs = espMillis() + (_retryLockstateCount * 333);
+            _network->publishAvailability(false);
         }
-        _network->publishKeyTurnerState(_keyTurnerState, _lastKeyTurnerState);
+        if(_hasConnected)
+        {
+            _network->publishKeyTurnerState(_keyTurnerState, _lastKeyTurnerState);
+        }
         return false;
     }
     else if (!_hasConnected)
@@ -536,6 +587,7 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
     }
 
     _retryLockstateCount = 0;
+    _network->publishAvailability(true);
 
     const NukiOpener::LockState& lockState = _keyTurnerState.lockState;
 
@@ -563,7 +615,7 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
         _statusUpdatedTs = espMillis();
     }
 
-    if((!isPinValid() || !_publishAuthData) &&
+    if(!isPinValid() &&
             _statusUpdated &&
             _keyTurnerState.nukiState == NukiOpener::State::ContinuousMode &&
             _keyTurnerState.trigger == NukiOpener::Trigger::Manual &&
@@ -577,7 +629,7 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
         _gpio->triggerStatusDisplayDoorbell(false);
         _network->publishRing(false);
     }
-    else if((!isPinValid() || !_publishAuthData) &&
+    else if(!isPinValid() &&
             _statusUpdated &&
             _keyTurnerState.trigger == NukiOpener::Trigger::Manual &&
             (_keyTurnerState.lockState == NukiOpener::LockState::Open ||
@@ -589,7 +641,7 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
         _gpio->triggerStatusDisplayDoorbell(false);
         _network->publishRing(false);
     }
-    else if((!isPinValid() || !_publishAuthData) &&
+    else if(!isPinValid() &&
             _statusUpdated &&
             _keyTurnerState.lockState == NukiOpener::LockState::Locked &&
             _lastKeyTurnerState.lockState == NukiOpener::LockState::Locked &&
@@ -602,7 +654,7 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
     }
     else
     {
-        if(_publishAuthData)
+        if(isPinValid() && _keyTurnerState.lockState != NukiOpener::LockState::Open && _keyTurnerState.lockState != NukiOpener::LockState::Opening)
         {
             Log->println("Publishing auth data");
             updateAuthData(false);
@@ -633,6 +685,7 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
 
         char lockStateStr[20];
         lockstateToString(_keyTurnerState.lockState, lockStateStr);
+        Log->print("Opener state: ");
         Log->println(lockStateStr);
     }
 
@@ -644,12 +697,13 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
 void NukiOpenerWrapper::updateBatteryState()
 {
     Nuki::CmdResult result = (Nuki::CmdResult)-1;
-    Log->print("Querying opener battery state: ");
 
     result = _nukiRetryHandler->retryComm([&]()
     {
         return _nukiOpener.requestBatteryReport(&_batteryReport);
     });
+    Log->print("Querying opener battery state: ");
+    NukiOpenerHelper::printCommandResult(result);
 
     if(result == Nuki::CmdResult::Success)
     {
@@ -681,7 +735,7 @@ void NukiOpenerWrapper::updateConfig()
 
         if(_preferences->getUInt(preference_nuki_id_opener, 0) == _nukiConfig.nukiId)
         {
-            _hasKeypad = _nukiConfig.hasKeypad == 1 || _nukiConfig.hasKeypadV2 == 1;
+            _hasKeypad = _nukiConfig.hasKeypad == 1 || (_nukiConfig.hasKeypadV2 != 0 && _nukiConfig.hasKeypadV2 != 255);
             _firmwareVersion = std::to_string(_nukiConfig.firmwareVersion[0]) + "." + std::to_string(_nukiConfig.firmwareVersion[1]) + "." + std::to_string(_nukiConfig.firmwareVersion[2]);
             _hardwareVersion = std::to_string(_nukiConfig.hardwareRevision[0]) + "." + std::to_string(_nukiConfig.hardwareRevision[1]);
             if(_preferences->getBool(preference_conf_info_enabled, true))
@@ -710,7 +764,7 @@ void NukiOpenerWrapper::updateConfig()
             if(result != Nuki::CmdResult::Success)
             {
                 Log->println("Nuki opener PIN is invalid or not set");
-                if(pinStatus != 2)
+                if(result == Nuki::CmdResult::Failed && pinStatus != 2)
                 {
                     _preferences->putInt(preference_opener_pin_status, (int)NukiPinState::Invalid);
                 }
@@ -785,12 +839,12 @@ void NukiOpenerWrapper::updateAuthData(bool retrieved)
             return _nukiOpener.retrieveLogEntries(0, _preferences->getInt(preference_authlog_max_entries, MAX_AUTHLOG), 1, false);
         });
 
-        Log->println(result);
+        Log->print("Retrieving log entries: ");
         NukiOpenerHelper::printCommandResult(result);
         if(result == Nuki::CmdResult::Success)
         {
             _waitAuthLogUpdateTs = espMillis() + 5000;
-            espDelayAck(100);
+            waitForLogEntries(_preferences->getInt(preference_authlog_max_entries, MAX_AUTHLOG));
 
             std::list<NukiOpener::LogEntry> log;
             _nukiOpener.getLogEntries(&log);
@@ -807,6 +861,11 @@ void NukiOpenerWrapper::updateAuthData(bool retrieved)
 
             if(log.size() > 0)
             {
+                if(retrieveMissingLogEntries(log))
+                {
+                    _waitAuthLogUpdateTs = 0;
+                    _network->publishAuthorizationInfo(log, false);
+                }
                 _network->publishAuthorizationInfo(log, true);
             }
         }
@@ -838,6 +897,80 @@ void NukiOpenerWrapper::updateAuthData(bool retrieved)
     postponeBleWatchdog();
 }
 
+void NukiOpenerWrapper::waitForLogEntries(uint32_t count)
+{
+    std::list<NukiOpener::LogEntry> log;
+    size_t lastSize = 0;
+    int64_t startTs = espMillis();
+    int64_t changedTs = startTs;
+
+    while(espMillis() - startTs < 5000)
+    {
+        espDelayAck(100);
+        _nukiOpener.getLogEntries(&log);
+
+        if(log.size() >= count)
+        {
+            break;
+        }
+
+        if(log.size() != lastSize)
+        {
+            lastSize = log.size();
+            changedTs = espMillis();
+        }
+        else if(espMillis() - changedTs > 500)
+        {
+            break;
+        }
+    }
+}
+
+bool NukiOpenerWrapper::retrieveMissingLogEntries(std::list<NukiOpener::LogEntry>& log)
+{
+    uint32_t lastRollingLog = _network->getLastRollingLog();
+
+    if(log.size() == 0 || lastRollingLog == 0 || log.front().index <= lastRollingLog + 1)
+    {
+        return false;
+    }
+
+    uint32_t count = log.front().index - lastRollingLog - 1;
+    uint32_t maxEntries = _preferences->getInt(preference_authlog_max_entries, MAX_AUTHLOG);
+
+    if(count > maxEntries)
+    {
+        count = maxEntries;
+    }
+
+    uint32_t startIndex = log.front().index - count;
+    Log->print("Retrieving missing log entries: ");
+
+    Nuki::CmdResult result = _nukiRetryHandler->retryComm([&]()
+    {
+        return _nukiOpener.retrieveLogEntries(startIndex, count, 0, false);
+    });
+
+    NukiOpenerHelper::printCommandResult(result);
+
+    if(result == Nuki::CmdResult::Success)
+    {
+        waitForLogEntries(count);
+
+        std::list<NukiOpener::LogEntry> missing;
+        _nukiOpener.getLogEntries(&missing);
+        Log->print("Missing log entries received: ");
+        Log->println(missing.size());
+        log.splice(log.begin(), missing);
+        log.sort([](const NukiOpener::LogEntry& a, const NukiOpener::LogEntry& b)
+        {
+            return a.index < b.index;
+        });
+    }
+
+    return true;
+}
+
 void NukiOpenerWrapper::updateKeypad(bool retrieved)
 {
     if(!_preferences->getBool(preference_keypad_info_enabled))
@@ -860,8 +993,9 @@ void NukiOpenerWrapper::updateKeypad(bool retrieved)
             return _nukiOpener.retrieveKeypadEntries(0, _preferences->getInt(preference_keypad_max_entries, MAX_KEYPAD));
         });
 
+        Log->print("Querying opener keypad: ");
         NukiOpenerHelper::printCommandResult(result);
-        if(result == Nuki::CmdResult::Success)
+        if(result == Nuki::CmdResult::Success && _waitKeypadUpdateTs == 0)
         {
             _waitKeypadUpdateTs = espMillis() + 5000;
         }
@@ -870,6 +1004,42 @@ void NukiOpenerWrapper::updateKeypad(bool retrieved)
     {
         std::list<NukiOpener::KeypadEntry> entries;
         _nukiOpener.getKeypadEntries(&entries);
+        {
+            int64_t nowTs = espMillis();
+            auto d = _keypadDeleted.begin();
+            while(d != _keypadDeleted.end())
+            {
+                if(nowTs - d->second > 300000)
+                {
+                    d = _keypadDeleted.erase(d);
+                }
+                else
+                {
+                    ++d;
+                }
+            }
+            auto e = entries.begin();
+            while(e != entries.end())
+            {
+                bool deleted = false;
+                for(const auto& del : _keypadDeleted)
+                {
+                    if(del.first == e->codeId)
+                    {
+                        deleted = true;
+                        break;
+                    }
+                }
+                if(deleted)
+                {
+                    e = entries.erase(e);
+                }
+                else
+                {
+                    ++e;
+                }
+            }
+        }
 
         Log->print("Opener keypad codes: ");
         Log->println(entries.size());
@@ -892,6 +1062,7 @@ void NukiOpenerWrapper::updateKeypad(bool retrieved)
         }
 
         _network->publishKeypad(entries, _maxKeypadCodeCount);
+        _keypadEntriesCache = entries;
 
         _keypadCodeIds.clear();
         _keypadCodes.clear();
@@ -923,12 +1094,13 @@ void NukiOpenerWrapper::updateTimeControl(bool retrieved)
     if(!retrieved)
     {
         Nuki::CmdResult result = (Nuki::CmdResult)-1;
-        Log->print("Querying opener timecontrol: ");
 
         result = _nukiRetryHandler->retryComm([&]()
         {
             return _nukiOpener.retrieveTimeControlEntries();
         });
+        Log->print("Querying opener timecontrol: ");
+        NukiOpenerHelper::printCommandResult(result);
 
         if(result == Nuki::CmdResult::Success)
         {
@@ -961,6 +1133,7 @@ void NukiOpenerWrapper::updateTimeControl(bool retrieved)
         }
 
         _network->publishTimeControl(timeControlEntries, _maxTimeControlEntryCount);
+        _timeControlEntriesCache = timeControlEntries;
 
         _timeControlIds.clear();
         _timeControlIds.reserve(timeControlEntries.size());
@@ -989,12 +1162,13 @@ void NukiOpenerWrapper::updateAuth(bool retrieved)
     if(!retrieved)
     {
         Nuki::CmdResult result = (Nuki::CmdResult)-1;
-        Log->print("Querying opener authorization: ");
 
         result = _nukiRetryHandler->retryComm([&]()
         {
             return _nukiOpener.retrieveAuthorizationEntries(0, _preferences->getInt(preference_auth_max_entries, MAX_AUTH));
         });
+        Log->print("Querying opener authorization: ");
+        NukiOpenerHelper::printCommandResult(result);
 
         if(result == Nuki::CmdResult::Success)
         {
@@ -1005,6 +1179,13 @@ void NukiOpenerWrapper::updateAuth(bool retrieved)
     {
         std::list<NukiOpener::AuthorizationEntry> authEntries;
         _nukiOpener.getAuthorizationEntries(&authEntries);
+
+        memset(_authCountByType, 0, sizeof(_authCountByType));
+        for(const auto& entry : authEntries)
+        {
+            ++_authCountByType[entry.idType < 6 ? entry.idType : 6];
+        }
+        _authEntriesRead = true;
 
         Log->print("Opener authorization entries: ");
         Log->println(authEntries.size());
@@ -1027,6 +1208,7 @@ void NukiOpenerWrapper::updateAuth(bool retrieved)
         }
 
         _network->publishAuth(authEntries, _maxAuthEntryCount);
+        _authEntriesCache = authEntries;
 
         _authIds.clear();
         _authIds.reserve(authEntries.size());
@@ -1037,6 +1219,26 @@ void NukiOpenerWrapper::updateAuth(bool retrieved)
     }
 
     postponeBleWatchdog();
+}
+
+void NukiOpenerWrapper::requestUpdate(uint8_t updates)
+{
+    _requestedUpdates |= updates;
+}
+
+const std::list<NukiOpener::KeypadEntry>& NukiOpenerWrapper::keypadEntries() const
+{
+    return _keypadEntriesCache;
+}
+
+const std::list<NukiOpener::TimeControlEntry>& NukiOpenerWrapper::timeControlEntries() const
+{
+    return _timeControlEntriesCache;
+}
+
+const std::list<NukiOpener::AuthorizationEntry>& NukiOpenerWrapper::authEntries() const
+{
+    return _authEntriesCache;
 }
 
 void NukiOpenerWrapper::postponeBleWatchdog()
@@ -1068,923 +1270,20 @@ LockActionResult NukiOpenerWrapper::onLockActionReceivedCallback(const char *val
         return LockActionResult::UnknownAction;
     }
 
-    nukiOpenerPreferences = new Preferences();
-    nukiOpenerPreferences->begin("nukihub", true);
-    uint32_t aclPrefs[17];
-    nukiOpenerPreferences->getBytes(preference_acl, &aclPrefs, sizeof(aclPrefs));
+    const uint32_t* aclPrefs = nukiOpenerInst->_aclPrefs;
 
     if((action == NukiOpener::LockAction::ActivateRTO && (int)aclPrefs[9] == 1) || (action == NukiOpener::LockAction::DeactivateRTO && (int)aclPrefs[10] == 1) || (action == NukiOpener::LockAction::ElectricStrikeActuation && (int)aclPrefs[11] == 1) || (action == NukiOpener::LockAction::ActivateCM && (int)aclPrefs[12] == 1) || (action == NukiOpener::LockAction::DeactivateCM && (int)aclPrefs[13] == 1) || (action == NukiOpener::LockAction::FobAction1 && (int)aclPrefs[14] == 1) || (action == NukiOpener::LockAction::FobAction2 && (int)aclPrefs[15] == 1) || (action == NukiOpener::LockAction::FobAction3 && (int)aclPrefs[16] == 1))
     {
-        nukiOpenerPreferences->end();
         nukiOpenerInst->_nextLockAction = action;
         return LockActionResult::Success;
     }
 
-    nukiOpenerPreferences->end();
     return LockActionResult::AccessDenied;
 }
 
 void NukiOpenerWrapper::onConfigUpdateReceivedCallback(const char *value)
 {
     nukiOpenerInst->onConfigUpdateReceived(value);
-}
-
-void NukiOpenerWrapper::onConfigUpdateReceived(const char *value)
-{
-    JsonDocument jsonResult;
-
-    if(!_nukiConfigValid)
-    {
-        jsonResult["general"] = "configNotReady";
-        serializeJson(jsonResult, _buffer, _bufferSize);
-        _network->publishConfigCommandResult(_buffer);
-        return;
-    }
-
-    if(!isPinValid())
-    {
-        jsonResult["general"] = "noValidPinSet";
-        serializeJson(jsonResult, _buffer, _bufferSize);
-        _network->publishConfigCommandResult(_buffer);
-        return;
-    }
-
-    JsonDocument json;
-    DeserializationError jsonError = deserializeJson(json, value);
-
-    if(jsonError)
-    {
-        jsonResult["general"] = "invalidJson";
-        serializeJson(jsonResult, _buffer, _bufferSize);
-        _network->publishConfigCommandResult(_buffer);
-        return;
-    }
-
-    Nuki::CmdResult cmdResult;
-    const char *basicKeys[14] = {"name", "latitude", "longitude", "pairingEnabled", "buttonEnabled", "ledFlashEnabled", "timeZoneOffset", "dstMode", "fobAction1",  "fobAction2", "fobAction3", "operatingMode", "advertisingMode", "timeZone"};
-    const char *advancedKeys[22] = {"intercomID", "busModeSwitch", "shortCircuitDuration", "electricStrikeDelay", "randomElectricStrikeDelay", "electricStrikeDuration", "disableRtoAfterRing", "rtoTimeout", "doorbellSuppression", "doorbellSuppressionDuration", "soundRing", "soundOpen", "soundRto", "soundCm", "soundConfirmation", "soundLevel", "singleButtonPressAction", "doubleButtonPressAction", "batteryType", "automaticBatteryTypeDetection", "rebootNuki", "recalibrateNuki"};
-    bool basicUpdated = false;
-    bool advancedUpdated = false;
-
-    for(int i=0; i < 14; i++)
-    {
-        if(json[basicKeys[i]].is<JsonVariantConst>())
-        {
-            JsonVariantConst jsonKey = json[basicKeys[i]];
-            char *jsonchar;
-
-            if (jsonKey.is<float>())
-            {
-                itoa(jsonKey, jsonchar, 10);
-            }
-            else if (jsonKey.is<bool>())
-            {
-                if (jsonKey)
-                {
-                    itoa(1, jsonchar, 10);
-                }
-                else
-                {
-                    itoa(0, jsonchar, 10);
-                }
-            }
-            else if (jsonKey.is<const char*>())
-            {
-                jsonchar = (char*)jsonKey.as<const char*>();
-            }
-
-            if(strlen(jsonchar) == 0)
-            {
-                jsonResult[basicKeys[i]] = "noValueSet";
-                continue;
-            }
-
-            if((int)_basicOpenerConfigAclPrefs[i] == 1)
-            {
-                cmdResult = Nuki::CmdResult::Error;
-                int retryCount = 0;
-
-                while(retryCount < _nrOfRetries + 1)
-                {
-                    if(strcmp(basicKeys[i], "name") == 0)
-                    {
-                        if(strlen(jsonchar) <= 32)
-                        {
-                            if(strcmp((const char*)_nukiConfig.name, jsonchar) == 0)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setName(std::string(jsonchar));
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "valueTooLong";
-                        }
-                    }
-                    else if(strcmp(basicKeys[i], "latitude") == 0)
-                    {
-                        const float keyvalue = atof(jsonchar);
-
-                        if(keyvalue > 0)
-                        {
-                            if(_nukiConfig.latitude == keyvalue)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setLatitude(keyvalue);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(basicKeys[i], "longitude") == 0)
-                    {
-                        const float keyvalue = atof(jsonchar);
-
-                        if(keyvalue > 0)
-                        {
-                            if(_nukiConfig.longitude == keyvalue)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setLongitude(keyvalue);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(basicKeys[i], "pairingEnabled") == 0)
-                    {
-                        const uint8_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue == 0 || keyvalue == 1)
-                        {
-                            if(_nukiConfig.pairingEnabled == keyvalue)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.enablePairing((keyvalue > 0));
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(basicKeys[i], "buttonEnabled") == 0)
-                    {
-                        const uint8_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue == 0 || keyvalue == 1)
-                        {
-                            if(_nukiConfig.buttonEnabled == keyvalue)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.enableButton((keyvalue > 0));
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(basicKeys[i], "ledFlashEnabled") == 0)
-                    {
-                        const uint8_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue == 0 || keyvalue == 1)
-                        {
-                            if(_nukiConfig.ledFlashEnabled == keyvalue)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.enableLedFlash((keyvalue > 0));
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(basicKeys[i], "timeZoneOffset") == 0)
-                    {
-                        const int16_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue >= 0 && keyvalue <= 60)
-                        {
-                            if(_nukiConfig.timeZoneOffset == keyvalue)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setTimeZoneOffset(keyvalue);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(basicKeys[i], "dstMode") == 0)
-                    {
-                        const uint8_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue == 0 || keyvalue == 1)
-                        {
-                            if(_nukiConfig.dstMode == keyvalue)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.enableDst((keyvalue > 0));
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(basicKeys[i], "fobAction1") == 0)
-                    {
-                        const uint8_t fobAct1 = NukiOpenerHelper::fobActionToInt(jsonchar);
-
-                        if(fobAct1 != 99)
-                        {
-                            if(_nukiConfig.fobAction1 == fobAct1)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setFobAction(1, fobAct1);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(basicKeys[i], "fobAction2") == 0)
-                    {
-                        const uint8_t fobAct2 = NukiOpenerHelper::fobActionToInt(jsonchar);
-
-                        if(fobAct2 != 99)
-                        {
-                            if(_nukiConfig.fobAction2 == fobAct2)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setFobAction(2, fobAct2);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(basicKeys[i], "fobAction3") == 0)
-                    {
-                        const uint8_t fobAct3 = NukiOpenerHelper::fobActionToInt(jsonchar);
-
-                        if(fobAct3 != 99)
-                        {
-                            if(_nukiConfig.fobAction3 == fobAct3)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setFobAction(3, fobAct3);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(basicKeys[i], "operatingMode") == 0)
-                    {
-                        const uint8_t opmode = NukiOpenerHelper::operatingModeToInt(jsonchar);
-
-                        if(opmode != 99)
-                        {
-                            if(_nukiConfig.operatingMode == opmode)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setOperatingMode(opmode);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(basicKeys[i], "advertisingMode") == 0)
-                    {
-                        Nuki::AdvertisingMode advmode = NukiOpenerHelper::advertisingModeToEnum(jsonchar);
-
-                        if((int)advmode != 0xff)
-                        {
-                            if(_nukiConfig.advertisingMode == advmode)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setAdvertisingMode(advmode);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(basicKeys[i], "timeZone") == 0)
-                    {
-                        Nuki::TimeZoneId tzid = NukiHelper::timeZoneToEnum(jsonchar);
-
-                        if((int)tzid != 0xff)
-                        {
-                            if(_nukiConfig.timeZoneId == tzid)
-                            {
-                                jsonResult[basicKeys[i]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setTimeZoneId(tzid);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[basicKeys[i]] = "invalidValue";
-                        }
-                    }
-
-                    if(cmdResult != Nuki::CmdResult::Success)
-                    {
-                        ++retryCount;
-                    }
-                    else
-                    {
-                        break;
-                    }
-                }
-
-                if(cmdResult == Nuki::CmdResult::Success)
-                {
-                    basicUpdated = true;
-                }
-
-                if(!jsonResult[basicKeys[i]])
-                {
-                    char resultStr[15] = {0};
-                    NukiOpener::cmdResultToString(cmdResult, resultStr);
-                    jsonResult[basicKeys[i]] = resultStr;
-                }
-            }
-            else
-            {
-                jsonResult[basicKeys[i]] = "accessDenied";
-            }
-        }
-    }
-
-    for(int j=0; j < 22; j++)
-    {
-        if(json[advancedKeys[j]].is<JsonVariantConst>())
-        {
-            JsonVariantConst jsonKey = json[advancedKeys[j]];
-            char *jsonchar;
-
-            if (jsonKey.is<float>())
-            {
-                itoa(jsonKey, jsonchar, 10);
-            }
-            else if (jsonKey.is<bool>())
-            {
-                if (jsonKey)
-                {
-                    itoa(1, jsonchar, 10);
-                }
-                else
-                {
-                    itoa(0, jsonchar, 10);
-                }
-            }
-            else if (jsonKey.is<const char*>())
-            {
-                jsonchar = (char*)jsonKey.as<const char*>();
-            }
-
-            if(strlen(jsonchar) == 0)
-            {
-                jsonResult[advancedKeys[j]] = "noValueSet";
-                continue;
-            }
-
-            if((int)_advancedOpenerConfigAclPrefs[j] == 1)
-            {
-                cmdResult = Nuki::CmdResult::Error;
-                int retryCount = 0;
-
-                while(retryCount < _nrOfRetries + 1)
-                {
-                    if(strcmp(advancedKeys[j], "intercomID") == 0)
-                    {
-                        const uint16_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue >= 0)
-                        {
-                            if(_nukiAdvancedConfig.intercomID == keyvalue)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setIntercomID(keyvalue);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "busModeSwitch") == 0)
-                    {
-                        const uint8_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue == 0 || keyvalue == 1)
-                        {
-                            if(_nukiAdvancedConfig.busModeSwitch == keyvalue)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setBusModeSwitch((keyvalue > 0));
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "shortCircuitDuration") == 0)
-                    {
-                        const uint16_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue >= 0)
-                        {
-                            if(_nukiAdvancedConfig.shortCircuitDuration == keyvalue)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setShortCircuitDuration(keyvalue);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "electricStrikeDelay") == 0)
-                    {
-                        const uint16_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue >= 0 && keyvalue <= 30000)
-                        {
-                            if(_nukiAdvancedConfig.electricStrikeDelay == keyvalue)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setElectricStrikeDelay(keyvalue);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "randomElectricStrikeDelay") == 0)
-                    {
-                        const uint8_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue == 0 || keyvalue == 1)
-                        {
-                            if(_nukiAdvancedConfig.randomElectricStrikeDelay == keyvalue)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.enableRandomElectricStrikeDelay((keyvalue > 0));
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "electricStrikeDuration") == 0)
-                    {
-                        const uint16_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue >= 1000 && keyvalue <= 30000)
-                        {
-                            if(_nukiAdvancedConfig.electricStrikeDuration == keyvalue)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setElectricStrikeDuration(keyvalue);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "disableRtoAfterRing") == 0)
-                    {
-                        const uint8_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue == 0 || keyvalue == 1)
-                        {
-                            if(_nukiAdvancedConfig.disableRtoAfterRing == keyvalue)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.disableRtoAfterRing((keyvalue > 0));
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "rtoTimeout") == 0)
-                    {
-                        const uint8_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue >= 5 && keyvalue <= 60)
-                        {
-                            if(_nukiAdvancedConfig.rtoTimeout == keyvalue)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setRtoTimeout(keyvalue);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "doorbellSuppression") == 0)
-                    {
-                        const uint8_t dbsupr = NukiOpenerHelper::doorbellSuppressionToInt(jsonchar);
-
-                        if(dbsupr != 99)
-                        {
-                            if(_nukiAdvancedConfig.doorbellSuppression == dbsupr)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setDoorbellSuppression(dbsupr);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "doorbellSuppressionDuration") == 0)
-                    {
-                        const uint16_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue >= 500 && keyvalue <= 10000)
-                        {
-                            if(_nukiAdvancedConfig.doorbellSuppressionDuration == keyvalue)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setDoorbellSuppressionDuration(keyvalue);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "soundRing") == 0)
-                    {
-                        const uint8_t sound = NukiOpenerHelper::soundToInt(jsonchar);
-
-                        if(sound != 99)
-                        {
-                            if(_nukiAdvancedConfig.soundRing == sound)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setSoundRing(sound);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "soundOpen") == 0)
-                    {
-                        const uint8_t sound = NukiOpenerHelper::soundToInt(jsonchar);
-
-                        if(sound != 99)
-                        {
-                            if(_nukiAdvancedConfig.soundOpen == sound)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setSoundOpen(sound);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "soundRto") == 0)
-                    {
-                        const uint8_t sound = NukiOpenerHelper::soundToInt(jsonchar);
-
-                        if(sound != 99)
-                        {
-                            if(_nukiAdvancedConfig.soundRto == sound)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setSoundRto(sound);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "soundCm") == 0)
-                    {
-                        const uint8_t sound = NukiOpenerHelper::soundToInt(jsonchar);
-
-                        if(sound != 99)
-                        {
-                            if(_nukiAdvancedConfig.soundCm == sound)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setSoundCm(sound);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "soundConfirmation") == 0)
-                    {
-                        const uint8_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue == 0 || keyvalue == 1)
-                        {
-                            if(_nukiAdvancedConfig.soundConfirmation == keyvalue)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.enableSoundConfirmation((keyvalue > 0));
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "soundLevel") == 0)
-                    {
-                        const uint8_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue >= 0 && keyvalue <= 255)
-                        {
-                            if(_nukiAdvancedConfig.soundLevel == keyvalue)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setSoundLevel(keyvalue);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "singleButtonPressAction") == 0)
-                    {
-                        NukiOpener::ButtonPressAction sbpa = NukiOpenerHelper::buttonPressActionToEnum(jsonchar);
-
-                        if((int)sbpa != 0xff)
-                        {
-                            if(_nukiAdvancedConfig.singleButtonPressAction == sbpa)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setSingleButtonPressAction(sbpa);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "doubleButtonPressAction") == 0)
-                    {
-                        NukiOpener::ButtonPressAction dbpa = NukiOpenerHelper::buttonPressActionToEnum(jsonchar);
-
-                        if((int)dbpa != 0xff)
-                        {
-                            if(_nukiAdvancedConfig.doubleButtonPressAction == dbpa)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setDoubleButtonPressAction(dbpa);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "batteryType") == 0)
-                    {
-                        Nuki::BatteryType battype = NukiOpenerHelper::batteryTypeToEnum(jsonchar);
-
-                        if((int)battype != 0xff)
-                        {
-                            if(_nukiAdvancedConfig.batteryType == battype)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.setBatteryType(battype);
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "automaticBatteryTypeDetection") == 0)
-                    {
-                        const uint8_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue == 0 || keyvalue == 1)
-                        {
-                            if(_nukiAdvancedConfig.automaticBatteryTypeDetection == keyvalue)
-                            {
-                                jsonResult[advancedKeys[j]] = "unchanged";
-                            }
-                            else
-                            {
-                                cmdResult = _nukiOpener.enableAutoBatteryTypeDetection((keyvalue > 0));
-                            }
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "rebootNuki") == 0)
-                    {
-                        const uint8_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue == 1)
-                        {
-                            cmdResult = _nukiOpener.requestReboot();
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-                    else if(strcmp(advancedKeys[j], "recalibrateNuki") == 0)
-                    {
-                        const uint8_t keyvalue = atoi(jsonchar);
-
-                        if(keyvalue == 1)
-                        {
-                            cmdResult = _nukiOpener.requestCalibration();
-                        }
-                        else
-                        {
-                            jsonResult[advancedKeys[j]] = "invalidValue";
-                        }
-                    }
-
-                    if(cmdResult != Nuki::CmdResult::Success)
-                    {
-                        ++retryCount;
-                    }
-                    else
-                    {
-                        break;
-                    }
-                }
-
-                if(cmdResult == Nuki::CmdResult::Success)
-                {
-                    advancedUpdated = true;
-                }
-
-                if(!jsonResult[advancedKeys[j]])
-                {
-                    char resultStr[15] = {0};
-                    NukiOpener::cmdResultToString(cmdResult, resultStr);
-                    jsonResult[advancedKeys[j]] = resultStr;
-                }
-            }
-            else
-            {
-                jsonResult[advancedKeys[j]] = "accessDenied";
-            }
-        }
-    }
-
-    if(basicUpdated || advancedUpdated)
-    {
-        jsonResult["general"] = "success";
-    }
-    else
-    {
-        jsonResult["general"] = "noChange";
-    }
-
-    _nextConfigUpdateTs = espMillis() + 300;
-
-    serializeJson(jsonResult, _buffer, _bufferSize);
-    _network->publishConfigCommandResult(_buffer);
-
-    return;
 }
 
 void NukiOpenerWrapper::onKeypadCommandReceivedCallback(const char *command, const uint &id, const String &name, const String &code, const int& enabled)
@@ -2033,1551 +1332,6 @@ void NukiOpenerWrapper::gpioActionCallback(const GpioAction &action, const int& 
 }
 
 
-void NukiOpenerWrapper::onKeypadCommandReceived(const char *command, const uint &id, const String &name, const String &code, const int& enabled)
-{
-    if(_disableNonJSON)
-    {
-        return;
-    }
-
-    if(!_preferences->getBool(preference_keypad_control_enabled, false))
-    {
-        _network->publishKeypadCommandResult("KeypadControlDisabled");
-        return;
-    }
-
-    if(!hasKeypad())
-    {
-        if(_nukiConfigValid)
-        {
-            _network->publishKeypadCommandResult("KeypadNotAvailable");
-        }
-        return;
-    }
-    if(!_keypadEnabled)
-    {
-        return;
-    }
-
-    bool idExists = std::find(_keypadCodeIds.begin(), _keypadCodeIds.end(), id) != _keypadCodeIds.end();
-    int codeInt = code.toInt();
-    bool codeValid = codeInt > 100000 && codeInt < 1000000 && (code.indexOf('0') == -1);
-    Nuki::CmdResult result = (Nuki::CmdResult)-1;
-    int retryCount = 0;
-
-    while(retryCount < _nrOfRetries + 1)
-    {
-        if(strcmp(command, "add") == 0)
-        {
-            if(name == "" || name == "--")
-            {
-                _network->publishKeypadCommandResult("MissingParameterName");
-                return;
-            }
-            if(codeInt == 0)
-            {
-                _network->publishKeypadCommandResult("MissingParameterCode");
-                return;
-            }
-            if(!codeValid)
-            {
-                _network->publishKeypadCommandResult("CodeInvalid");
-                return;
-            }
-
-            NukiOpener::NewKeypadEntry entry;
-            memset(&entry, 0, sizeof(entry));
-            size_t nameLen = name.length();
-            memcpy(&entry.name, name.c_str(), nameLen > 20 ? 20 : nameLen);
-            entry.code = codeInt;
-            result = _nukiOpener.addKeypadEntry(entry);
-            Log->print("Add keypad code: ");
-            Log->println((int)result);
-            updateKeypad(false);
-        }
-        else if(strcmp(command, "delete") == 0)
-        {
-            if(!idExists)
-            {
-                _network->publishKeypadCommandResult("UnknownId");
-                return;
-            }
-
-            result = _nukiOpener.deleteKeypadEntry(id);
-            Log->print("Delete keypad code: ");
-            Log->println((int)result);
-            updateKeypad(false);
-        }
-        else if(strcmp(command, "update") == 0)
-        {
-            if(name == "" || name == "--")
-            {
-                _network->publishKeypadCommandResult("MissingParameterName");
-                return;
-            }
-            if(codeInt == 0)
-            {
-                _network->publishKeypadCommandResult("MissingParameterCode");
-                return;
-            }
-            if(!codeValid)
-            {
-                _network->publishKeypadCommandResult("CodeInvalid");
-                return;
-            }
-            if(!idExists)
-            {
-                _network->publishKeypadCommandResult("UnknownId");
-                return;
-            }
-
-            NukiOpener::UpdatedKeypadEntry entry;
-            memset(&entry, 0, sizeof(entry));
-            entry.codeId = id;
-            size_t nameLen = name.length();
-            memcpy(&entry.name, name.c_str(), nameLen > 20 ? 20 : nameLen);
-            entry.code = codeInt;
-            entry.enabled = enabled == 0 ? 0 : 1;
-            result = _nukiOpener.updateKeypadEntry(entry);
-            Log->print("Update keypad code: ");
-            Log->println((int)result);
-            updateKeypad(false);
-        }
-        else if(strcmp(command, "--") == 0)
-        {
-            return;
-        }
-        else
-        {
-            _network->publishKeypadCommandResult("UnknownCommand");
-            return;
-        }
-
-        if(result != Nuki::CmdResult::Success)
-        {
-            ++retryCount;
-        }
-        else
-        {
-            break;
-        }
-    }
-
-    if((int)result != -1)
-    {
-        char resultStr[15];
-        memset(&resultStr, 0, sizeof(resultStr));
-        NukiOpener::cmdResultToString(result, resultStr);
-        _network->publishKeypadCommandResult(resultStr);
-    }
-}
-
-void NukiOpenerWrapper::onKeypadJsonCommandReceived(const char *value)
-{
-    if(!isPinValid())
-    {
-        _network->publishKeypadJsonCommandResult("noValidPinSet");
-        return;
-    }
-
-    if(!_preferences->getBool(preference_keypad_control_enabled, false))
-    {
-        _network->publishKeypadJsonCommandResult("keypadControlDisabled");
-        return;
-    }
-
-    if(!hasKeypad())
-    {
-        if(_nukiConfigValid)
-        {
-            _network->publishKeypadJsonCommandResult("keypadNotAvailable");
-            return;
-        }
-
-        _network->publishKeypadJsonCommandResult("configNotReady");
-        return;
-    }
-
-    if(!_keypadEnabled)
-    {
-        _network->publishKeypadJsonCommandResult("keypadDisabled");
-        return;
-    }
-
-    JsonDocument json;
-    DeserializationError jsonError = deserializeJson(json, value);
-
-    if(jsonError)
-    {
-        _network->publishKeypadJsonCommandResult("invalidJson");
-        return;
-    }
-
-    char oldName[21];
-    const char *action = json["action"].as<const char*>();
-    uint16_t codeId = json["codeId"].as<unsigned int>();
-    uint32_t code;
-    uint8_t enabled;
-    uint8_t timeLimited;
-    String name;
-    String allowedFrom;
-    String allowedUntil;
-    String allowedWeekdays;
-    String allowedFromTime;
-    String allowedUntilTime;
-
-    if(json["code"].is<JsonVariant>())
-    {
-        code = json["code"].as<unsigned int>();
-    }
-    else
-    {
-        code = 12;
-    }
-
-    if(json["enabled"].is<JsonVariant>())
-    {
-        enabled = json["enabled"].as<unsigned int>();
-    }
-    else
-    {
-        enabled = 2;
-    }
-
-    if(json["timeLimited"].is<JsonVariant>())
-    {
-        timeLimited = json["timeLimited"].as<unsigned int>();
-    }
-    else
-    {
-        timeLimited = 2;
-    }
-
-    if(json["name"].is<JsonVariant>())
-    {
-        name = json["name"].as<String>();
-    }
-    if(json["allowedFrom"].is<JsonVariant>())
-    {
-        allowedFrom = json["allowedFrom"].as<String>();
-    }
-    if(json["allowedUntil"].is<JsonVariant>())
-    {
-        allowedUntil = json["allowedUntil"].as<String>();
-    }
-    if(json["allowedWeekdays"].is<JsonVariant>())
-    {
-        allowedWeekdays = json["allowedWeekdays"].as<String>();
-    }
-    if(json["allowedFromTime"].is<JsonVariant>())
-    {
-        allowedFromTime = json["allowedFromTime"].as<String>();
-    }
-    if(json["allowedUntilTime"].is<JsonVariant>())
-    {
-        allowedUntilTime = json["allowedUntilTime"].as<String>();
-    }
-
-    if(action)
-    {
-        bool idExists = false;
-
-        if(codeId)
-        {
-            idExists = std::find(_keypadCodeIds.begin(), _keypadCodeIds.end(), codeId) != _keypadCodeIds.end();
-        }
-
-        if(strcmp(action, "check") == 0)
-        {
-            if(!_preferences->getBool(preference_keypad_check_code_enabled, false))
-            {
-                _network->publishKeypadJsonCommandResult("checkingKeypadCodesDisabled");
-                return;
-            }
-
-            if((pow(_invalidCount, 5) + _lastCodeCheck) > espMillis())
-            {
-                _network->publishKeypadJsonCommandResult("checkingCodesBlockedTooManyInvalid");
-                _lastCodeCheck = espMillis();
-                return;
-            }
-
-            _lastCodeCheck = espMillis();
-
-            if(idExists)
-            {
-                auto it1 = std::find(_keypadCodeIds.begin(), _keypadCodeIds.end(), codeId);
-                int index = it1 - _keypadCodeIds.begin();
-                Log->print("Check keypad code: ");
-
-                if(code == _keypadCodes[index])
-                {
-                    _invalidCount = 0;
-                    _network->publishKeypadJsonCommandResult("codeValid");
-                    Log->println("Valid");
-                    return;
-                }
-                else
-                {
-                    _invalidCount++;
-                    _network->publishKeypadJsonCommandResult("codeInvalid");
-                    Log->print("Invalid\nInvalid count: ");
-                    Log->println(_invalidCount);
-                    return;
-                }
-            }
-            else
-            {
-                _invalidCount++;
-                _network->publishKeypadJsonCommandResult("noExistingCodeIdSet");
-                Log->print("Invalid count: ");
-                Log->println(_invalidCount);
-                return;
-            }
-        }
-        else
-        {
-            Nuki::CmdResult result = (Nuki::CmdResult)-1;
-            int retryCount = 0;
-
-            while(retryCount < _nrOfRetries + 1)
-            {
-                if(strcmp(action, "delete") == 0)
-                {
-                    if(idExists)
-                    {
-                        result = _nukiOpener.deleteKeypadEntry(codeId);
-                        Log->print("Delete keypad code: ");
-                        Log->println((int)result);
-                    }
-                    else
-                    {
-                        _network->publishKeypadJsonCommandResult("noExistingCodeIdSet");
-                        return;
-                    }
-                }
-                else if(strcmp(action, "add") == 0 || strcmp(action, "update") == 0)
-                {
-                    if(name.length() < 1)
-                    {
-                        if (strcmp(action, "update") != 0)
-                        {
-                            _network->publishKeypadJsonCommandResult("noNameSet");
-                            return;
-                        }
-                    }
-
-                    if(code != 12)
-                    {
-                        String codeStr = json["code"].as<String>();
-                        bool codeValid = code > 100000 && code < 1000000 && (codeStr.indexOf('0') == -1);
-
-                        if (!codeValid)
-                        {
-                            _network->publishKeypadJsonCommandResult("noValidCodeSet");
-                            return;
-                        }
-                    }
-                    else if (strcmp(action, "update") != 0)
-                    {
-                        _network->publishKeypadJsonCommandResult("noCodeSet");
-                        return;
-                    }
-
-                    unsigned int allowedFromAr[6];
-                    unsigned int allowedUntilAr[6];
-                    unsigned int allowedFromTimeAr[2];
-                    unsigned int allowedUntilTimeAr[2];
-                    uint8_t allowedWeekdaysInt = 0;
-
-                    if(timeLimited == 1)
-                    {
-                        if(allowedFrom.length() > 0)
-                        {
-                            if(allowedFrom.length() == 19)
-                            {
-                                allowedFromAr[0] = (uint16_t)allowedFrom.substring(0, 4).toInt();
-                                allowedFromAr[1] = (uint8_t)allowedFrom.substring(5, 7).toInt();
-                                allowedFromAr[2] = (uint8_t)allowedFrom.substring(8, 10).toInt();
-                                allowedFromAr[3] = (uint8_t)allowedFrom.substring(11, 13).toInt();
-                                allowedFromAr[4] = (uint8_t)allowedFrom.substring(14, 16).toInt();
-                                allowedFromAr[5] = (uint8_t)allowedFrom.substring(17, 19).toInt();
-
-                                if(allowedFromAr[0] < 2000 || allowedFromAr[0] > 3000 || allowedFromAr[1] < 1 || allowedFromAr[1] > 12 || allowedFromAr[2] < 1 || allowedFromAr[2] > 31 || allowedFromAr[3] < 0 || allowedFromAr[3] > 23 || allowedFromAr[4] < 0 || allowedFromAr[4] > 59 || allowedFromAr[5] < 0 || allowedFromAr[5] > 59)
-                                {
-                                    _network->publishKeypadJsonCommandResult("invalidAllowedFrom");
-                                    return;
-                                }
-                            }
-                            else
-                            {
-                                _network->publishKeypadJsonCommandResult("invalidAllowedFrom");
-                                return;
-                            }
-                        }
-
-                        if(allowedUntil.length() > 0)
-                        {
-                            if(allowedUntil.length() == 19)
-                            {
-                                allowedUntilAr[0] = (uint16_t)allowedUntil.substring(0, 4).toInt();
-                                allowedUntilAr[1] = (uint8_t)allowedUntil.substring(5, 7).toInt();
-                                allowedUntilAr[2] = (uint8_t)allowedUntil.substring(8, 10).toInt();
-                                allowedUntilAr[3] = (uint8_t)allowedUntil.substring(11, 13).toInt();
-                                allowedUntilAr[4] = (uint8_t)allowedUntil.substring(14, 16).toInt();
-                                allowedUntilAr[5] = (uint8_t)allowedUntil.substring(17, 19).toInt();
-
-                                if(allowedUntilAr[0] < 2000 || allowedUntilAr[0] > 3000 || allowedUntilAr[1] < 1 || allowedUntilAr[1] > 12 || allowedUntilAr[2] < 1 || allowedUntilAr[2] > 31 || allowedUntilAr[3] < 0 || allowedUntilAr[3] > 23 || allowedUntilAr[4] < 0 || allowedUntilAr[4] > 59 || allowedUntilAr[5] < 0 || allowedUntilAr[5] > 59)
-                                {
-                                    _network->publishKeypadJsonCommandResult("invalidAllowedUntil");
-                                    return;
-                                }
-                            }
-                            else
-                            {
-                                _network->publishKeypadJsonCommandResult("invalidAllowedUntil");
-                                return;
-                            }
-                        }
-
-                        if(allowedFromTime.length() > 0)
-                        {
-                            if(allowedFromTime.length() == 5)
-                            {
-                                allowedFromTimeAr[0] = (uint8_t)allowedFromTime.substring(0, 2).toInt();
-                                allowedFromTimeAr[1] = (uint8_t)allowedFromTime.substring(3, 5).toInt();
-
-                                if(allowedFromTimeAr[0] < 0 || allowedFromTimeAr[0] > 23 || allowedFromTimeAr[1] < 0 || allowedFromTimeAr[1] > 59)
-                                {
-                                    _network->publishKeypadJsonCommandResult("invalidAllowedFromTime");
-                                    return;
-                                }
-                            }
-                            else
-                            {
-                                _network->publishKeypadJsonCommandResult("invalidAllowedFromTime");
-                                return;
-                            }
-                        }
-
-                        if(allowedUntilTime.length() > 0)
-                        {
-                            if(allowedUntilTime.length() == 5)
-                            {
-                                allowedUntilTimeAr[0] = (uint8_t)allowedUntilTime.substring(0, 2).toInt();
-                                allowedUntilTimeAr[1] = (uint8_t)allowedUntilTime.substring(3, 5).toInt();
-
-                                if(allowedUntilTimeAr[0] < 0 || allowedUntilTimeAr[0] > 23 || allowedUntilTimeAr[1] < 0 || allowedUntilTimeAr[1] > 59)
-                                {
-                                    _network->publishKeypadJsonCommandResult("invalidAllowedUntilTime");
-                                    return;
-                                }
-                            }
-                            else
-                            {
-                                _network->publishKeypadJsonCommandResult("invalidAllowedUntilTime");
-                                return;
-                            }
-                        }
-
-                        if(allowedWeekdays.indexOf("mon") >= 0)
-                        {
-                            allowedWeekdaysInt += 64;
-                        }
-                        if(allowedWeekdays.indexOf("tue") >= 0)
-                        {
-                            allowedWeekdaysInt += 32;
-                        }
-                        if(allowedWeekdays.indexOf("wed") >= 0)
-                        {
-                            allowedWeekdaysInt += 16;
-                        }
-                        if(allowedWeekdays.indexOf("thu") >= 0)
-                        {
-                            allowedWeekdaysInt += 8;
-                        }
-                        if(allowedWeekdays.indexOf("fri") >= 0)
-                        {
-                            allowedWeekdaysInt += 4;
-                        }
-                        if(allowedWeekdays.indexOf("sat") >= 0)
-                        {
-                            allowedWeekdaysInt += 2;
-                        }
-                        if(allowedWeekdays.indexOf("sun") >= 0)
-                        {
-                            allowedWeekdaysInt += 1;
-                        }
-                    }
-
-                    if(strcmp(action, "add") == 0)
-                    {
-                        NukiOpener::NewKeypadEntry entry;
-                        memset(&entry, 0, sizeof(entry));
-                        size_t nameLen = name.length();
-                        memcpy(&entry.name, name.c_str(), nameLen > 20 ? 20 : nameLen);
-                        entry.code = code;
-                        entry.timeLimited = timeLimited == 1 ? 1 : 0;
-
-                        if(allowedFrom.length() > 0)
-                        {
-                            entry.allowedFromYear = allowedFromAr[0];
-                            entry.allowedFromMonth = allowedFromAr[1];
-                            entry.allowedFromDay = allowedFromAr[2];
-                            entry.allowedFromHour = allowedFromAr[3];
-                            entry.allowedFromMin = allowedFromAr[4];
-                            entry.allowedFromSec = allowedFromAr[5];
-                        }
-
-                        if(allowedUntil.length() > 0)
-                        {
-                            entry.allowedUntilYear = allowedUntilAr[0];
-                            entry.allowedUntilMonth = allowedUntilAr[1];
-                            entry.allowedUntilDay = allowedUntilAr[2];
-                            entry.allowedUntilHour = allowedUntilAr[3];
-                            entry.allowedUntilMin = allowedUntilAr[4];
-                            entry.allowedUntilSec = allowedUntilAr[5];
-                        }
-
-                        entry.allowedWeekdays = allowedWeekdaysInt;
-
-                        if(allowedFromTime.length() > 0)
-                        {
-                            entry.allowedFromTimeHour = allowedFromTimeAr[0];
-                            entry.allowedFromTimeMin = allowedFromTimeAr[1];
-                        }
-
-                        if(allowedUntilTime.length() > 0)
-                        {
-                            entry.allowedUntilTimeHour = allowedUntilTimeAr[0];
-                            entry.allowedUntilTimeMin = allowedUntilTimeAr[1];
-                        }
-
-                        result = _nukiOpener.addKeypadEntry(entry);
-                        Log->print("Add keypad code: ");
-                        Log->println((int)result);
-                    }
-                    else if (strcmp(action, "update") == 0)
-                    {
-                        if(!codeId)
-                        {
-                            _network->publishKeypadJsonCommandResult("noCodeIdSet");
-                            return;
-                        }
-
-                        if(!idExists)
-                        {
-                            _network->publishKeypadJsonCommandResult("noExistingCodeIdSet");
-                            return;
-                        }
-
-                        Nuki::CmdResult resultKp = _nukiOpener.retrieveKeypadEntries(0, _preferences->getInt(preference_keypad_max_entries, MAX_KEYPAD));
-                        bool foundExisting = false;
-
-                        if(resultKp == Nuki::CmdResult::Success)
-                        {
-                            espDelayAck(5000);
-                            std::list<NukiOpener::KeypadEntry> entries;
-                            _nukiOpener.getKeypadEntries(&entries);
-
-                            for(const auto& entry : entries)
-                            {
-                                if (codeId != entry.codeId)
-                                {
-                                    continue;
-                                }
-                                else
-                                {
-                                    foundExisting = true;
-                                }
-
-                                if(name.length() < 1)
-                                {
-                                    memset(oldName, 0, sizeof(oldName));
-                                    memcpy(oldName, entry.name, sizeof(entry.name));
-                                }
-                                if(code == 12)
-                                {
-                                    code = entry.code;
-                                }
-                                if(enabled == 2)
-                                {
-                                    enabled = entry.enabled;
-                                }
-                                if(timeLimited == 2)
-                                {
-                                    timeLimited = entry.timeLimited;
-                                }
-                                if(allowedFrom.length() < 1)
-                                {
-                                    allowedFrom = "old";
-                                    allowedFromAr[0] = entry.allowedFromYear;
-                                    allowedFromAr[1] = entry.allowedFromMonth;
-                                    allowedFromAr[2] = entry.allowedFromDay;
-                                    allowedFromAr[3] = entry.allowedFromHour;
-                                    allowedFromAr[4] = entry.allowedFromMin;
-                                    allowedFromAr[5] = entry.allowedFromSec;
-                                }
-                                if(allowedUntil.length() < 1)
-                                {
-                                    allowedUntil = "old";
-                                    allowedUntilAr[0] = entry.allowedUntilYear;
-                                    allowedUntilAr[1] = entry.allowedUntilMonth;
-                                    allowedUntilAr[2] = entry.allowedUntilDay;
-                                    allowedUntilAr[3] = entry.allowedUntilHour;
-                                    allowedUntilAr[4] = entry.allowedUntilMin;
-                                    allowedUntilAr[5] = entry.allowedUntilSec;
-                                }
-                                if(allowedWeekdays.length() < 1)
-                                {
-                                    allowedWeekdaysInt = entry.allowedWeekdays;
-                                }
-                                if(allowedFromTime.length() < 1)
-                                {
-                                    allowedFromTime = "old";
-                                    allowedFromTimeAr[0] = entry.allowedFromTimeHour;
-                                    allowedFromTimeAr[1] = entry.allowedFromTimeMin;
-                                }
-
-                                if(allowedUntilTime.length() < 1)
-                                {
-                                    allowedUntilTime = "old";
-                                    allowedUntilTimeAr[0] = entry.allowedUntilTimeHour;
-                                    allowedUntilTimeAr[1] = entry.allowedUntilTimeMin;
-                                }
-
-                            }
-
-                            if(!foundExisting)
-                            {
-                                _network->publishKeypadJsonCommandResult("failedToRetrieveExistingKeypadEntry");
-                                return;
-                            }
-                        }
-                        else
-                        {
-                            _network->publishKeypadJsonCommandResult("failedToRetrieveExistingKeypadEntry");
-                            return;
-                        }
-
-                        NukiOpener::UpdatedKeypadEntry entry;
-
-                        memset(&entry, 0, sizeof(entry));
-                        entry.codeId = codeId;
-                        entry.code = code;
-
-                        if(name.length() < 1)
-                        {
-                            size_t nameLen = strlen(oldName);
-                            memcpy(&entry.name, oldName, nameLen > 20 ? 20 : nameLen);
-                        }
-                        else
-                        {
-                            size_t nameLen = name.length();
-                            memcpy(&entry.name, name.c_str(), nameLen > 20 ? 20 : nameLen);
-                        }
-                        entry.enabled = enabled;
-                        entry.timeLimited = timeLimited;
-
-                        if(enabled == 1)
-                        {
-                            if(timeLimited == 1)
-                            {
-                                if(allowedFrom.length() > 0)
-                                {
-                                    entry.allowedFromYear = allowedFromAr[0];
-                                    entry.allowedFromMonth = allowedFromAr[1];
-                                    entry.allowedFromDay = allowedFromAr[2];
-                                    entry.allowedFromHour = allowedFromAr[3];
-                                    entry.allowedFromMin = allowedFromAr[4];
-                                    entry.allowedFromSec = allowedFromAr[5];
-                                }
-
-                                if(allowedUntil.length() > 0)
-                                {
-                                    entry.allowedUntilYear = allowedUntilAr[0];
-                                    entry.allowedUntilMonth = allowedUntilAr[1];
-                                    entry.allowedUntilDay = allowedUntilAr[2];
-                                    entry.allowedUntilHour = allowedUntilAr[3];
-                                    entry.allowedUntilMin = allowedUntilAr[4];
-                                    entry.allowedUntilSec = allowedUntilAr[5];
-                                }
-
-                                entry.allowedWeekdays = allowedWeekdaysInt;
-
-                                if(allowedFromTime.length() > 0)
-                                {
-                                    entry.allowedFromTimeHour = allowedFromTimeAr[0];
-                                    entry.allowedFromTimeMin = allowedFromTimeAr[1];
-                                }
-
-                                if(allowedUntilTime.length() > 0)
-                                {
-                                    entry.allowedUntilTimeHour = allowedUntilTimeAr[0];
-                                    entry.allowedUntilTimeMin = allowedUntilTimeAr[1];
-                                }
-                            }
-                        }
-
-                        result = _nukiOpener.updateKeypadEntry(entry);
-                        Log->print("Update keypad code: ");
-                        Log->println((int)result);
-                    }
-                }
-                else
-                {
-                    _network->publishKeypadJsonCommandResult("invalidAction");
-                    return;
-                }
-
-                if(result != Nuki::CmdResult::Success)
-                {
-                    ++retryCount;
-                }
-                else
-                {
-                    break;
-                }
-            }
-
-            updateKeypad(false);
-
-            if((int)result != -1)
-            {
-                char resultStr[15];
-                memset(&resultStr, 0, sizeof(resultStr));
-                NukiOpener::cmdResultToString(result, resultStr);
-                _network->publishKeypadJsonCommandResult(resultStr);
-            }
-        }
-    }
-    else
-    {
-        _network->publishKeypadJsonCommandResult("noActionSet");
-        return;
-    }
-}
-
-void NukiOpenerWrapper::onTimeControlCommandReceived(const char *value)
-{
-    if(!_nukiConfigValid)
-    {
-        _network->publishTimeControlCommandResult("configNotReady");
-        return;
-    }
-
-    if(!isPinValid())
-    {
-        _network->publishTimeControlCommandResult("noValidPinSet");
-        return;
-    }
-
-    if(!_preferences->getBool(preference_timecontrol_control_enabled, false))
-    {
-        _network->publishTimeControlCommandResult("timeControlControlDisabled");
-        return;
-    }
-
-    JsonDocument json;
-    DeserializationError jsonError = deserializeJson(json, value);
-
-    if(jsonError)
-    {
-        _network->publishTimeControlCommandResult("invalidJson");
-        return;
-    }
-
-    const char *action = json["action"].as<const char*>();
-    uint8_t entryId = json["entryId"].as<unsigned int>();
-    uint8_t enabled;
-    String weekdays;
-    String time;
-    String lockAction;
-    NukiOpener::LockAction timeControlLockAction;
-
-    if(json["enabled"].is<JsonVariant>())
-    {
-        enabled = json["enabled"].as<unsigned int>();
-    }
-    else
-    {
-        enabled = 2;
-    }
-
-    if(json["weekdays"].is<JsonVariant>())
-    {
-        weekdays = json["weekdays"].as<String>();
-    }
-    if(json["time"].is<JsonVariant>())
-    {
-        time = json["time"].as<String>();
-    }
-    if(json["lockAction"].is<JsonVariant>())
-    {
-        lockAction = json["lockAction"].as<String>();
-    }
-
-    if(lockAction.length() > 0)
-    {
-        timeControlLockAction = NukiOpenerHelper::lockActionToEnum(lockAction.c_str());
-
-        if((int)timeControlLockAction == 0xff)
-        {
-            _network->publishTimeControlCommandResult("invalidLockAction");
-            return;
-        }
-    }
-
-    if(action)
-    {
-        bool idExists = false;
-
-        if(entryId)
-        {
-            idExists = std::find(_timeControlIds.begin(), _timeControlIds.end(), entryId) != _timeControlIds.end();
-        }
-
-        Nuki::CmdResult result = (Nuki::CmdResult)-1;
-        int retryCount = 0;
-
-        while(retryCount < _nrOfRetries + 1)
-        {
-            if(strcmp(action, "delete") == 0)
-            {
-                if(idExists)
-                {
-                    result = _nukiOpener.removeTimeControlEntry(entryId);
-                    Log->print("Delete timecontrol: ");
-                    Log->println((int)result);
-                }
-                else
-                {
-                    _network->publishTimeControlCommandResult("noExistingEntryIdSet");
-                    return;
-                }
-            }
-            else if(strcmp(action, "add") == 0 || strcmp(action, "update") == 0)
-            {
-                uint8_t timeHour;
-                uint8_t timeMin;
-                uint8_t weekdaysInt = 0;
-                unsigned int timeAr[2];
-
-                if(time.length() > 0)
-                {
-                    if(time.length() == 5)
-                    {
-                        timeAr[0] = (uint8_t)time.substring(0, 2).toInt();
-                        timeAr[1] = (uint8_t)time.substring(3, 5).toInt();
-
-                        if(timeAr[0] < 0 || timeAr[0] > 23 || timeAr[1] < 0 || timeAr[1] > 59)
-                        {
-                            _network->publishTimeControlCommandResult("invalidTime");
-                            return;
-                        }
-                    }
-                    else
-                    {
-                        _network->publishTimeControlCommandResult("invalidTime");
-                        return;
-                    }
-                }
-
-                if(weekdays.indexOf("mon") >= 0)
-                {
-                    weekdaysInt += 64;
-                }
-                if(weekdays.indexOf("tue") >= 0)
-                {
-                    weekdaysInt += 32;
-                }
-                if(weekdays.indexOf("wed") >= 0)
-                {
-                    weekdaysInt += 16;
-                }
-                if(weekdays.indexOf("thu") >= 0)
-                {
-                    weekdaysInt += 8;
-                }
-                if(weekdays.indexOf("fri") >= 0)
-                {
-                    weekdaysInt += 4;
-                }
-                if(weekdays.indexOf("sat") >= 0)
-                {
-                    weekdaysInt += 2;
-                }
-                if(weekdays.indexOf("sun") >= 0)
-                {
-                    weekdaysInt += 1;
-                }
-
-                if(strcmp(action, "add") == 0)
-                {
-                    NukiOpener::NewTimeControlEntry entry;
-                    memset(&entry, 0, sizeof(entry));
-                    entry.weekdays = weekdaysInt;
-
-                    if(time.length() > 0)
-                    {
-                        entry.timeHour = timeAr[0];
-                        entry.timeMin = timeAr[1];
-                    }
-
-                    entry.lockAction = timeControlLockAction;
-                    result = _nukiOpener.addTimeControlEntry(entry);
-                    Log->print("Add timecontrol: ");
-                    Log->println((int)result);
-                }
-                else if (strcmp(action, "update") == 0)
-                {
-                    if(!idExists)
-                    {
-                        _network->publishTimeControlCommandResult("noExistingEntryIdSet");
-                        return;
-                    }
-
-                    Nuki::CmdResult resultTc = _nukiOpener.retrieveTimeControlEntries();
-                    bool foundExisting = false;
-
-                    if(resultTc == Nuki::CmdResult::Success)
-                    {
-                        espDelayAck(5000);
-                        std::list<NukiOpener::TimeControlEntry> timeControlEntries;
-                        _nukiOpener.getTimeControlEntries(&timeControlEntries);
-
-                        for(const auto& entry : timeControlEntries)
-                        {
-                            if (entryId != entry.entryId)
-                            {
-                                continue;
-                            }
-                            else
-                            {
-                                foundExisting = true;
-                            }
-
-                            if(enabled == 2)
-                            {
-                                enabled = entry.enabled;
-                            }
-                            if(weekdays.length() < 1)
-                            {
-                                weekdaysInt = entry.weekdays;
-                            }
-                            if(time.length() < 1)
-                            {
-                                time = "old";
-                                timeAr[0] = entry.timeHour;
-                                timeAr[1] = entry.timeMin;
-                            }
-                            if(lockAction.length() < 1)
-                            {
-                                timeControlLockAction = entry.lockAction;
-                            }
-                        }
-
-                        if(!foundExisting)
-                        {
-                            _network->publishTimeControlCommandResult("failedToRetrieveExistingTimeControlEntry");
-                            return;
-                        }
-                    }
-                    else
-                    {
-                        _network->publishTimeControlCommandResult("failedToRetrieveExistingTimeControlEntry");
-                        return;
-                    }
-
-                    NukiOpener::TimeControlEntry entry;
-                    memset(&entry, 0, sizeof(entry));
-                    entry.entryId = entryId;
-                    entry.enabled = enabled;
-                    entry.weekdays = weekdaysInt;
-
-                    if(time.length() > 0)
-                    {
-                        entry.timeHour = timeAr[0];
-                        entry.timeMin = timeAr[1];
-                    }
-
-                    entry.lockAction = timeControlLockAction;
-                    result = _nukiOpener.updateTimeControlEntry(entry);
-                    Log->print("Update timecontrol: ");
-                    Log->println((int)result);
-                }
-            }
-            else
-            {
-                _network->publishTimeControlCommandResult("invalidAction");
-                return;
-            }
-
-            if(result != Nuki::CmdResult::Success)
-            {
-                ++retryCount;
-            }
-            else
-            {
-                break;
-            }
-        }
-
-        if((int)result != -1)
-        {
-            char resultStr[15];
-            memset(&resultStr, 0, sizeof(resultStr));
-            NukiOpener::cmdResultToString(result, resultStr);
-            _network->publishTimeControlCommandResult(resultStr);
-        }
-
-        _nextConfigUpdateTs = espMillis() + 300;
-    }
-    else
-    {
-        _network->publishTimeControlCommandResult("noActionSet");
-        return;
-    }
-}
-
-void NukiOpenerWrapper::onAuthCommandReceived(const char *value)
-{
-    if(!_nukiConfigValid)
-    {
-        _network->publishAuthCommandResult("configNotReady");
-        return;
-    }
-
-    if(!isPinValid())
-    {
-        _network->publishAuthCommandResult("noValidPinSet");
-        return;
-    }
-
-    if(!_preferences->getBool(preference_auth_control_enabled))
-    {
-        _network->publishAuthCommandResult("keypadControlDisabled");
-        return;
-    }
-
-    JsonDocument json;
-    DeserializationError jsonError = deserializeJson(json, value);
-
-    if(jsonError)
-    {
-        _network->publishAuthCommandResult("invalidJson");
-        return;
-    }
-
-    char oldName[33];
-    const char *action = json["action"].as<const char*>();
-    uint32_t authId = json["authId"].as<unsigned int>();
-    //uint8_t idType = json["idType"].as<unsigned int>();
-    //unsigned char secretKeyK[32] = {0x00};
-    uint8_t remoteAllowed;
-    uint8_t enabled;
-    uint8_t timeLimited;
-    String name;
-    //String sharedKey;
-    String allowedFrom;
-    String allowedUntil;
-    String allowedWeekdays;
-    String allowedFromTime;
-    String allowedUntilTime;
-
-    if(json["remoteAllowed"].is<JsonVariant>())
-    {
-        remoteAllowed = json["remoteAllowed"].as<unsigned int>();
-    }
-    else
-    {
-        remoteAllowed = 2;
-    }
-
-    if(json["enabled"].is<JsonVariant>())
-    {
-        enabled = json["enabled"].as<unsigned int>();
-    }
-    else
-    {
-        enabled = 2;
-    }
-
-    if(json["timeLimited"].is<JsonVariant>())
-    {
-        timeLimited = json["timeLimited"].as<unsigned int>();
-    }
-    else
-    {
-        timeLimited = 2;
-    }
-
-    if(json["name"].is<JsonVariant>())
-    {
-        name = json["name"].as<String>();
-    }
-    //if(json["sharedKey"].is<JsonVariant>()) sharedKey = json["sharedKey"].as<String>();
-    if(json["allowedFrom"].is<JsonVariant>())
-    {
-        allowedFrom = json["allowedFrom"].as<String>();
-    }
-    if(json["allowedUntil"].is<JsonVariant>())
-    {
-        allowedUntil = json["allowedUntil"].as<String>();
-    }
-    if(json["allowedWeekdays"].is<JsonVariant>())
-    {
-        allowedWeekdays = json["allowedWeekdays"].as<String>();
-    }
-    if(json["allowedFromTime"].is<JsonVariant>())
-    {
-        allowedFromTime = json["allowedFromTime"].as<String>();
-    }
-    if(json["allowedUntilTime"].is<JsonVariant>())
-    {
-        allowedUntilTime = json["allowedUntilTime"].as<String>();
-    }
-
-    if(action)
-    {
-        bool idExists = false;
-
-        if(authId)
-        {
-            idExists = std::find(_authIds.begin(), _authIds.end(), authId) != _authIds.end();
-        }
-
-        Nuki::CmdResult result = (Nuki::CmdResult)-1;
-        int retryCount = 0;
-
-        while(retryCount < _nrOfRetries)
-        {
-            if(strcmp(action, "delete") == 0)
-            {
-                if(idExists)
-                {
-                    result = _nukiOpener.deleteAuthorizationEntry(authId);
-                    Log->print("Delete authorization: ");
-                    Log->println((int)result);
-                }
-                else
-                {
-                    _network->publishAuthCommandResult("noExistingAuthIdSet");
-                    return;
-                }
-            }
-            else if(strcmp(action, "add") == 0 || strcmp(action, "update") == 0)
-            {
-                if(name.length() < 1)
-                {
-                    if (strcmp(action, "update") != 0)
-                    {
-                        _network->publishAuthCommandResult("noNameSet");
-                        return;
-                    }
-                }
-
-                /*
-                if(sharedKey.length() != 64)
-                {
-                    if (strcmp(action, "update") != 0)
-                    {
-                        _network->publishAuthCommandResult("noSharedKeySet");
-                        return;
-                    }
-                }
-                else
-                {
-                    for(int i=0; i<sharedKey.length();i+=2) secretKeyK[(i/2)] = std::stoi(sharedKey.substring(i, i+2).c_str(), nullptr, 16);
-                }
-                */
-
-                unsigned int allowedFromAr[6];
-                unsigned int allowedUntilAr[6];
-                unsigned int allowedFromTimeAr[2];
-                unsigned int allowedUntilTimeAr[2];
-                uint8_t allowedWeekdaysInt = 0;
-
-                if(timeLimited == 1)
-                {
-                    if(allowedFrom.length() > 0)
-                    {
-                        if(allowedFrom.length() == 19)
-                        {
-                            allowedFromAr[0] = (uint16_t)allowedFrom.substring(0, 4).toInt();
-                            allowedFromAr[1] = (uint8_t)allowedFrom.substring(5, 7).toInt();
-                            allowedFromAr[2] = (uint8_t)allowedFrom.substring(8, 10).toInt();
-                            allowedFromAr[3] = (uint8_t)allowedFrom.substring(11, 13).toInt();
-                            allowedFromAr[4] = (uint8_t)allowedFrom.substring(14, 16).toInt();
-                            allowedFromAr[5] = (uint8_t)allowedFrom.substring(17, 19).toInt();
-
-                            if(allowedFromAr[0] < 2000 || allowedFromAr[0] > 3000 || allowedFromAr[1] < 1 || allowedFromAr[1] > 12 || allowedFromAr[2] < 1 || allowedFromAr[2] > 31 || allowedFromAr[3] < 0 || allowedFromAr[3] > 23 || allowedFromAr[4] < 0 || allowedFromAr[4] > 59 || allowedFromAr[5] < 0 || allowedFromAr[5] > 59)
-                            {
-                                _network->publishAuthCommandResult("invalidAllowedFrom");
-                                return;
-                            }
-                        }
-                        else
-                        {
-                            _network->publishAuthCommandResult("invalidAllowedFrom");
-                            return;
-                        }
-                    }
-
-                    if(allowedUntil.length() > 0)
-                    {
-                        if(allowedUntil.length() == 19)
-                        {
-                            allowedUntilAr[0] = (uint16_t)allowedUntil.substring(0, 4).toInt();
-                            allowedUntilAr[1] = (uint8_t)allowedUntil.substring(5, 7).toInt();
-                            allowedUntilAr[2] = (uint8_t)allowedUntil.substring(8, 10).toInt();
-                            allowedUntilAr[3] = (uint8_t)allowedUntil.substring(11, 13).toInt();
-                            allowedUntilAr[4] = (uint8_t)allowedUntil.substring(14, 16).toInt();
-                            allowedUntilAr[5] = (uint8_t)allowedUntil.substring(17, 19).toInt();
-
-                            if(allowedUntilAr[0] < 2000 || allowedUntilAr[0] > 3000 || allowedUntilAr[1] < 1 || allowedUntilAr[1] > 12 || allowedUntilAr[2] < 1 || allowedUntilAr[2] > 31 || allowedUntilAr[3] < 0 || allowedUntilAr[3] > 23 || allowedUntilAr[4] < 0 || allowedUntilAr[4] > 59 || allowedUntilAr[5] < 0 || allowedUntilAr[5] > 59)
-                            {
-                                _network->publishAuthCommandResult("invalidAllowedUntil");
-                                return;
-                            }
-                        }
-                        else
-                        {
-                            _network->publishAuthCommandResult("invalidAllowedUntil");
-                            return;
-                        }
-                    }
-
-                    if(allowedFromTime.length() > 0)
-                    {
-                        if(allowedFromTime.length() == 5)
-                        {
-                            allowedFromTimeAr[0] = (uint8_t)allowedFromTime.substring(0, 2).toInt();
-                            allowedFromTimeAr[1] = (uint8_t)allowedFromTime.substring(3, 5).toInt();
-
-                            if(allowedFromTimeAr[0] < 0 || allowedFromTimeAr[0] > 23 || allowedFromTimeAr[1] < 0 || allowedFromTimeAr[1] > 59)
-                            {
-                                _network->publishAuthCommandResult("invalidAllowedFromTime");
-                                return;
-                            }
-                        }
-                        else
-                        {
-                            _network->publishAuthCommandResult("invalidAllowedFromTime");
-                            return;
-                        }
-                    }
-
-                    if(allowedUntilTime.length() > 0)
-                    {
-                        if(allowedUntilTime.length() == 5)
-                        {
-                            allowedUntilTimeAr[0] = (uint8_t)allowedUntilTime.substring(0, 2).toInt();
-                            allowedUntilTimeAr[1] = (uint8_t)allowedUntilTime.substring(3, 5).toInt();
-
-                            if(allowedUntilTimeAr[0] < 0 || allowedUntilTimeAr[0] > 23 || allowedUntilTimeAr[1] < 0 || allowedUntilTimeAr[1] > 59)
-                            {
-                                _network->publishAuthCommandResult("invalidAllowedUntilTime");
-                                return;
-                            }
-                        }
-                        else
-                        {
-                            _network->publishAuthCommandResult("invalidAllowedUntilTime");
-                            return;
-                        }
-                    }
-
-                    if(allowedWeekdays.indexOf("mon") >= 0)
-                    {
-                        allowedWeekdaysInt += 64;
-                    }
-                    if(allowedWeekdays.indexOf("tue") >= 0)
-                    {
-                        allowedWeekdaysInt += 32;
-                    }
-                    if(allowedWeekdays.indexOf("wed") >= 0)
-                    {
-                        allowedWeekdaysInt += 16;
-                    }
-                    if(allowedWeekdays.indexOf("thu") >= 0)
-                    {
-                        allowedWeekdaysInt += 8;
-                    }
-                    if(allowedWeekdays.indexOf("fri") >= 0)
-                    {
-                        allowedWeekdaysInt += 4;
-                    }
-                    if(allowedWeekdays.indexOf("sat") >= 0)
-                    {
-                        allowedWeekdaysInt += 2;
-                    }
-                    if(allowedWeekdays.indexOf("sun") >= 0)
-                    {
-                        allowedWeekdaysInt += 1;
-                    }
-                }
-
-                if(strcmp(action, "add") == 0)
-                {
-                    _network->publishAuthCommandResult("addActionNotSupported");
-                    return;
-
-                    NukiOpener::NewAuthorizationEntry entry;
-                    memset(&entry, 0, sizeof(entry));
-                    size_t nameLen = name.length();
-                    memcpy(&entry.name, name.c_str(), nameLen > 32 ? 32 : nameLen);
-                    /*
-                    memcpy(&entry.sharedKey, secretKeyK, 32);
-
-                    if(idType != 1)
-                    {
-                        _network->publishAuthCommandResult("invalidIdType");
-                        return;
-                    }
-
-                    entry.idType = idType;
-                    */
-                    entry.remoteAllowed = remoteAllowed == 1 ? 1 : 0;
-                    entry.timeLimited = timeLimited == 1 ? 1 : 0;
-
-                    if(allowedFrom.length() > 0)
-                    {
-                        entry.allowedFromYear = allowedFromAr[0];
-                        entry.allowedFromMonth = allowedFromAr[1];
-                        entry.allowedFromDay = allowedFromAr[2];
-                        entry.allowedFromHour = allowedFromAr[3];
-                        entry.allowedFromMinute = allowedFromAr[4];
-                        entry.allowedFromSecond = allowedFromAr[5];
-                    }
-
-                    if(allowedUntil.length() > 0)
-                    {
-                        entry.allowedUntilYear = allowedUntilAr[0];
-                        entry.allowedUntilMonth = allowedUntilAr[1];
-                        entry.allowedUntilDay = allowedUntilAr[2];
-                        entry.allowedUntilHour = allowedUntilAr[3];
-                        entry.allowedUntilMinute = allowedUntilAr[4];
-                        entry.allowedUntilSecond = allowedUntilAr[5];
-                    }
-
-                    entry.allowedWeekdays = allowedWeekdaysInt;
-
-                    if(allowedFromTime.length() > 0)
-                    {
-                        entry.allowedFromTimeHour = allowedFromTimeAr[0];
-                        entry.allowedFromTimeMin = allowedFromTimeAr[1];
-                    }
-
-                    if(allowedUntilTime.length() > 0)
-                    {
-                        entry.allowedUntilTimeHour = allowedUntilTimeAr[0];
-                        entry.allowedUntilTimeMin = allowedUntilTimeAr[1];
-                    }
-
-                    result = _nukiOpener.addAuthorizationEntry(entry);
-                    Log->print("Add authorization: ");
-                    Log->println((int)result);
-                }
-                else if (strcmp(action, "update") == 0)
-                {
-                    if(!authId)
-                    {
-                        _network->publishAuthCommandResult("noAuthIdSet");
-                        return;
-                    }
-
-                    if(!idExists)
-                    {
-                        _network->publishAuthCommandResult("noExistingAuthIdSet");
-                        return;
-                    }
-
-                    Nuki::CmdResult resultAuth = _nukiOpener.retrieveAuthorizationEntries(0, _preferences->getInt(preference_auth_max_entries, MAX_AUTH));
-                    bool foundExisting = false;
-
-                    if(resultAuth == Nuki::CmdResult::Success)
-                    {
-                        espDelayAck(5000);
-                        std::list<NukiOpener::AuthorizationEntry> entries;
-                        _nukiOpener.getAuthorizationEntries(&entries);
-
-                        for(const auto& entry : entries)
-                        {
-                            if (authId != entry.authId)
-                            {
-                                continue;
-                            }
-                            else
-                            {
-                                foundExisting = true;
-                            }
-
-                            if(name.length() < 1)
-                            {
-                                memset(oldName, 0, sizeof(oldName));
-                                memcpy(oldName, entry.name, sizeof(entry.name));
-                            }
-                            if(remoteAllowed == 2)
-                            {
-                                remoteAllowed = entry.remoteAllowed;
-                            }
-                            if(enabled == 2)
-                            {
-                                enabled = entry.enabled;
-                            }
-                            if(timeLimited == 2)
-                            {
-                                timeLimited = entry.timeLimited;
-                            }
-                            if(allowedFrom.length() < 1)
-                            {
-                                allowedFrom = "old";
-                                allowedFromAr[0] = entry.allowedFromYear;
-                                allowedFromAr[1] = entry.allowedFromMonth;
-                                allowedFromAr[2] = entry.allowedFromDay;
-                                allowedFromAr[3] = entry.allowedFromHour;
-                                allowedFromAr[4] = entry.allowedFromMinute;
-                                allowedFromAr[5] = entry.allowedFromSecond;
-                            }
-                            if(allowedUntil.length() < 1)
-                            {
-                                allowedUntil = "old";
-                                allowedUntilAr[0] = entry.allowedUntilYear;
-                                allowedUntilAr[1] = entry.allowedUntilMonth;
-                                allowedUntilAr[2] = entry.allowedUntilDay;
-                                allowedUntilAr[3] = entry.allowedUntilHour;
-                                allowedUntilAr[4] = entry.allowedUntilMinute;
-                                allowedUntilAr[5] = entry.allowedUntilSecond;
-                            }
-                            if(allowedWeekdays.length() < 1)
-                            {
-                                allowedWeekdaysInt = entry.allowedWeekdays;
-                            }
-                            if(allowedFromTime.length() < 1)
-                            {
-                                allowedFromTime = "old";
-                                allowedFromTimeAr[0] = entry.allowedFromTimeHour;
-                                allowedFromTimeAr[1] = entry.allowedFromTimeMin;
-                            }
-
-                            if(allowedUntilTime.length() < 1)
-                            {
-                                allowedUntilTime = "old";
-                                allowedUntilTimeAr[0] = entry.allowedUntilTimeHour;
-                                allowedUntilTimeAr[1] = entry.allowedUntilTimeMin;
-                            }
-                        }
-
-                        if(!foundExisting)
-                        {
-                            _network->publishAuthCommandResult("failedToRetrieveExistingAuthorizationEntry");
-                            return;
-                        }
-                    }
-                    else
-                    {
-                        _network->publishAuthCommandResult("failedToRetrieveExistingAuthorizationEntry");
-                        return;
-                    }
-
-                    NukiOpener::UpdatedAuthorizationEntry entry;
-
-                    memset(&entry, 0, sizeof(entry));
-                    entry.authId = authId;
-
-                    if(name.length() < 1)
-                    {
-                        size_t nameLen = strlen(oldName);
-                        memcpy(&entry.name, oldName, nameLen > 20 ? 20 : nameLen);
-                    }
-                    else
-                    {
-                        size_t nameLen = name.length();
-                        memcpy(&entry.name, name.c_str(), nameLen > 20 ? 20 : nameLen);
-                    }
-                    entry.remoteAllowed = remoteAllowed;
-                    entry.enabled = enabled;
-                    entry.timeLimited = timeLimited;
-
-                    if(enabled == 1)
-                    {
-                        if(timeLimited == 1)
-                        {
-                            if(allowedFrom.length() > 0)
-                            {
-                                entry.allowedFromYear = allowedFromAr[0];
-                                entry.allowedFromMonth = allowedFromAr[1];
-                                entry.allowedFromDay = allowedFromAr[2];
-                                entry.allowedFromHour = allowedFromAr[3];
-                                entry.allowedFromMinute = allowedFromAr[4];
-                                entry.allowedFromSecond = allowedFromAr[5];
-                            }
-
-                            if(allowedUntil.length() > 0)
-                            {
-                                entry.allowedUntilYear = allowedUntilAr[0];
-                                entry.allowedUntilMonth = allowedUntilAr[1];
-                                entry.allowedUntilDay = allowedUntilAr[2];
-                                entry.allowedUntilHour = allowedUntilAr[3];
-                                entry.allowedUntilMinute = allowedUntilAr[4];
-                                entry.allowedUntilSecond = allowedUntilAr[5];
-                            }
-
-                            entry.allowedWeekdays = allowedWeekdaysInt;
-
-                            if(allowedFromTime.length() > 0)
-                            {
-                                entry.allowedFromTimeHour = allowedFromTimeAr[0];
-                                entry.allowedFromTimeMin = allowedFromTimeAr[1];
-                            }
-
-                            if(allowedUntilTime.length() > 0)
-                            {
-                                entry.allowedUntilTimeHour = allowedUntilTimeAr[0];
-                                entry.allowedUntilTimeMin = allowedUntilTimeAr[1];
-                            }
-                        }
-                    }
-
-                    result = _nukiOpener.updateAuthorizationEntry(entry);
-                    Log->print("Update authorization: ");
-                    Log->println((int)result);
-                }
-            }
-            else
-            {
-                _network->publishAuthCommandResult("invalidAction");
-                return;
-            }
-
-            if(result != Nuki::CmdResult::Success)
-            {
-                ++retryCount;
-            }
-            else
-            {
-                break;
-            }
-        }
-
-        updateAuth(false);
-
-        if((int)result != -1)
-        {
-            char resultStr[15];
-            memset(&resultStr, 0, sizeof(resultStr));
-            NukiOpener::cmdResultToString(result, resultStr);
-            _network->publishAuthCommandResult(resultStr);
-        }
-    }
-    else
-    {
-        _network->publishAuthCommandResult("noActionSet");
-        return;
-    }
-}
-
 const NukiOpener::OpenerState &NukiOpenerWrapper::keyTurnerState()
 {
     return _keyTurnerState;
@@ -3586,6 +1340,65 @@ const NukiOpener::OpenerState &NukiOpenerWrapper::keyTurnerState()
 const bool NukiOpenerWrapper::isPaired() const
 {
     return _paired;
+}
+
+uint8_t NukiOpenerWrapper::configUnknownBytes(unsigned char* dst, uint8_t maxLen) const
+{
+    return _nukiOpener.getConfigUnknownBytes(dst, maxLen);
+}
+
+uint8_t NukiOpenerWrapper::advancedConfigUnknownBytes(unsigned char* dst, uint8_t maxLen) const
+{
+    return _nukiOpener.getAdvancedConfigUnknownBytes(dst, maxLen);
+}
+
+uint16_t NukiOpenerWrapper::configPayloadLength() const
+{
+    return _nukiOpener.getConfigPayloadLength();
+}
+
+uint16_t NukiOpenerWrapper::advancedConfigPayloadLength() const
+{
+    return _nukiOpener.getAdvancedConfigPayloadLength();
+}
+
+size_t NukiOpenerWrapper::configBytes(unsigned char* dst, size_t maxLen) const
+{
+    size_t len = sizeof(_nukiConfig) < maxLen ? sizeof(_nukiConfig) : maxLen;
+    memcpy(dst, &_nukiConfig, len);
+    return len;
+}
+
+const NukiRetryHandler* NukiOpenerWrapper::retryHandler() const
+{
+    return _nukiRetryHandler;
+}
+
+int64_t NukiOpenerWrapper::lastStateQueryOkTs() const
+{
+    return _lastStateQueryOkTs;
+}
+
+int NukiOpenerWrapper::rssi() const
+{
+    return _nukiOpener.getRssi();
+}
+
+bool NukiOpenerWrapper::authEntriesRead() const
+{
+    return _authEntriesRead;
+}
+
+uint16_t NukiOpenerWrapper::authEntryCount(uint8_t idType) const
+{
+    return idType < 7 ? _authCountByType[idType] : 0;
+}
+
+size_t NukiOpenerWrapper::advancedConfigBytes(unsigned char* dst, size_t maxLen) const
+{
+    size_t len = sizeof(_nukiAdvancedConfig) < maxLen ? sizeof(_nukiAdvancedConfig) : maxLen;
+    memcpy(dst, &_nukiAdvancedConfig, len);
+    return len;
 }
 
 const bool NukiOpenerWrapper::hasKeypad() const
@@ -3638,7 +1451,12 @@ void NukiOpenerWrapper::readConfig()
 
     result = _nukiRetryHandler->retryComm([&]()
     {
-        return _nukiOpener.requestConfig(&_nukiConfig);
+        Nuki::CmdResult res = _nukiOpener.requestConfig(&_nukiConfig);
+        if(res == Nuki::CmdResult::Success && _nukiConfig.nukiId == 0)
+        {
+            return Nuki::CmdResult::Failed;
+        }
+        return res;
     });
     _nukiConfigValid = result == Nuki::CmdResult::Success;
 
@@ -3672,6 +1490,16 @@ void NukiOpenerWrapper::readAdvancedConfig()
 const std::string NukiOpenerWrapper::firmwareVersion() const
 {
     return _firmwareVersion;
+}
+
+NukiOpener::NukiOpener& NukiOpenerWrapper::nukiDevice()
+{
+    return _nukiOpener;
+}
+
+const std::string NukiOpenerWrapper::name() const
+{
+    return std::string((const char*)_nukiConfig.name);
 }
 
 const std::string NukiOpenerWrapper::hardwareVersion() const
@@ -3716,12 +1544,12 @@ void NukiOpenerWrapper::updateGpioOutputs()
     }
 }
 
-void NukiOpenerWrapper::updateTime()
+bool NukiOpenerWrapper::updateTime()
 {
     if(!isPinValid())
     {
         Log->println("No valid PIN set");
-        return;
+        return false;
     }
 
     time_t now;
@@ -3732,7 +1560,7 @@ void NukiOpenerWrapper::updateTime()
     if (int(tm.tm_year + 1900) < int(2025))
     {
         Log->println("NTP Time not valid, not updating Nuki device");
-        return;
+        return false;
     }
 
     Nuki::TimeValue nukiTime;
@@ -3753,4 +1581,22 @@ void NukiOpenerWrapper::updateTime()
 
     Log->print("Opener time update result: ");
     Log->println(resultStr);
+    return true;
+}
+
+void NukiOpenerWrapper::publishKeypadCache()
+{
+    std::list<NukiOpener::KeypadEntry> entries = _keypadEntriesCache;
+    entries.sort([](const NukiOpener::KeypadEntry& a, const NukiOpener::KeypadEntry& b)
+    {
+        return a.codeId < b.codeId;
+    });
+    _network->publishKeypad(entries, _maxKeypadCodeCount);
+    _keypadCodeIds.clear();
+    _keypadCodes.clear();
+    for(const auto& entry : entries)
+    {
+        _keypadCodeIds.push_back(entry.codeId);
+        _keypadCodes.push_back(entry.code);
+    }
 }

@@ -1,3 +1,4 @@
+#include "util/OtaImage.h"
 #include "NukiNetwork.h"
 #include "PreferencesKeys.h"
 #include "Logger.h"
@@ -6,20 +7,23 @@
 #include <HTTPClient.h>
 #include <NetworkClientSecure.h>
 #include "util/NetworkDeviceInstantiator.h"
+#include "util/StringUtil.h"
 #ifndef CONFIG_IDF_TARGET_ESP32H2
 #include "networkDevices/WifiDevice.h"
 #endif
 #include "networkDevices/EthernetDevice.h"
 #include "hal/wdt_hal.h"
 #include "esp_mac.h"
+#include "esp_heap_caps.h"
+#include "util/LowMemory.h"
 #include <ESP32Ping.h>
 
 NukiNetwork* NukiNetwork::_inst = nullptr;
 
 extern bool timeSynced;
-extern bool wifiFallback;
-extern bool disableNetwork;
-extern bool forceEnableWebServer;
+extern bool& wifiFallback;
+extern bool& disableNetwork;
+extern bool& forceEnableWebServer;
 extern const uint8_t x509_crt_imported_bundle_bin_start[] asm("_binary_x509_crt_bundle_start");
 extern const uint8_t x509_crt_imported_bundle_bin_end[]   asm("_binary_x509_crt_bundle_end");
 
@@ -212,7 +216,7 @@ void NukiNetwork::initialize()
         _preferences->putString(preference_hostname, _hostname);
     }
 
-    strcpy(_hostnameArr, _hostname.c_str());
+    copyBounded(_hostnameArr, _hostname, sizeof(_hostnameArr), "Hostname");
     _device->initialize();
 
     Log->print("Host name: ");
@@ -255,7 +259,7 @@ void NukiNetwork::initialize()
             _preferences->putString(preference_hostname, _hostname);
         }
 
-        strcpy(_hostnameArr, _hostname.c_str());
+        copyBounded(_hostnameArr, _hostname, sizeof(_hostnameArr), "Hostname");
         _device->initialize();
 
         Log->print("Host name: ");
@@ -263,7 +267,7 @@ void NukiNetwork::initialize()
 
         _device->mqttSetClientId(_hostnameArr);
         _device->mqttSetCleanSession(false);
-        _device->mqttSetKeepAlive(60);
+        _device->mqttSetKeepAlive(_preferences->getInt(preference_mqtt_keepalive, 60));
 
         char gpioPath[250];
         bool rebGpio = rebuildGpio();
@@ -333,30 +337,14 @@ void NukiNetwork::readSettings()
 void NukiNetwork::setMQTTConnectionSettings()
 {
     String mqttPath = _preferences->getString(preference_mqtt_lock_path, "");
-    memset(_nukiHubPath, 0, sizeof(_nukiHubPath));
-    size_t len = mqttPath.length();
-    for(int i=0; i < len; i++)
-    {
-        _nukiHubPath[i] = mqttPath.charAt(i);
-    }
+    copyBounded(_nukiHubPath, mqttPath, sizeof(_nukiHubPath), "MQTT path");
 
     String maintenancePathPrefix = _preferences->getString(preference_mqtt_lock_path);
-    memset(_maintenancePathPrefix, 0, sizeof(_maintenancePathPrefix));
-    len = maintenancePathPrefix.length();
-    for(int i=0; i < len; i++)
-    {
-        _maintenancePathPrefix[i] = maintenancePathPrefix.charAt(i);
-    }
+    copyBounded(_maintenancePathPrefix, maintenancePathPrefix, sizeof(_maintenancePathPrefix), "MQTT maintenance path");
 
     _lockPath = _preferences->getString(preference_mqtt_lock_path);
     String connectionStateTopic = _lockPath + mqtt_topic_mqtt_connection_state;
-
-    memset(_mqttConnectionStateTopic, 0, sizeof(_mqttConnectionStateTopic));
-    len = connectionStateTopic.length();
-    for(int i=0; i < len; i++)
-    {
-        _mqttConnectionStateTopic[i] = connectionStateTopic.charAt(i);
-    }
+    copyBounded(_mqttConnectionStateTopic, connectionStateTopic, sizeof(_mqttConnectionStateTopic), "MQTT connection state topic");
 
     if(_preferences->getString(preference_mqtt_hass_discovery, "") != "" && !_preferences->getBool(preference_mqtt_hass_enabled, false))
     {
@@ -367,8 +355,10 @@ void NukiNetwork::setMQTTConnectionSettings()
     memset(_mqttUser, 0, sizeof(_mqttUser));
     memset(_mqttPass, 0, sizeof(_mqttPass));
 
+    // Bounded copies: the web form limits these lengths only client-side and a
+    // config import not at all; an overflow here would corrupt memory on every boot.
     String brokerAddr = _preferences->getString(preference_mqtt_broker);
-    strcpy(_mqttBrokerAddr, brokerAddr.c_str());
+    copyBounded(_mqttBrokerAddr, brokerAddr, sizeof(_mqttBrokerAddr), "MQTT broker");
 
     _mqttPort = _preferences->getInt(preference_mqtt_broker_port, 0);
 
@@ -378,25 +368,8 @@ void NukiNetwork::setMQTTConnectionSettings()
         _preferences->putInt(preference_mqtt_broker_port, _mqttPort);
     }
 
-    String mqttUser = _preferences->getString(preference_mqtt_user);
-    if(mqttUser.length() > 0)
-    {
-        len = mqttUser.length();
-        for(int i=0; i < len; i++)
-        {
-            _mqttUser[i] = mqttUser.charAt(i);
-        }
-    }
-
-    String mqttPass = _preferences->getString(preference_mqtt_password);
-    if(mqttPass.length() > 0)
-    {
-        len = mqttPass.length();
-        for(int i=0; i < len; i++)
-        {
-            _mqttPass[i] = mqttPass.charAt(i);
-        }
-    }
+    copyBounded(_mqttUser, _preferences->getString(preference_mqtt_user), sizeof(_mqttUser), "MQTT user");
+    copyBounded(_mqttPass, _preferences->getString(preference_mqtt_password), sizeof(_mqttPass), "MQTT password");
 
     Log->print("MQTT Broker: ");
     Log->print(_mqttBrokerAddr);
@@ -575,69 +548,60 @@ bool NukiNetwork::update()
         _lastMaintenanceTs = ts;
     }
 
+    if((_hassPending & 1) && ts >= _hassRefreshTs && _device->mqttConnected() && _hadiscovery->tryBegin())
+    {
+        _hassPending &= ~1;
+        setupHASS(0, 0, {0}, {0}, {0}, false, false);
+        _hadiscovery->end();
+        _haSetupDone = true;
+    }
+
     if(_checkUpdates && (!_haEnabled || (_haEnabled && _haSetupDone)) && _hasInternet)
     {
-        if(_lastUpdateCheckTs == 0 || (ts - _lastUpdateCheckTs) > 86400000)
+        if(ts > _nextUpdateCheckTs && lowMemoryMode() && heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < LOW_MEMORY_UPDATE_CHECK_MIN_BLOCK)
         {
-            _lastUpdateCheckTs = ts;
-            bool otaManifestSuccess = false;
+            Log->println("Update check postponed, not enough contiguous memory for the HTTPS request");
+            _nextUpdateCheckTs = ts + 3600000;
+        }
+        else if(ts > _nextUpdateCheckTs)
+        {
             JsonDocument doc;
 
-            NetworkClientSecure *client = new NetworkClientSecure;
-            if (client)
+            if (fetchOtaManifest(doc, 5000))
             {
-                client->setCACertBundle(x509_crt_imported_bundle_bin_start, x509_crt_imported_bundle_bin_end - x509_crt_imported_bundle_bin_start);
+                const char* latestVersion = doc[otaChannel(doc)]["fullversion"];
+
+                Log->print("Update check: latest version is ");
+                Log->println(latestVersion);
+
+                publishString(_maintenancePathPrefix, mqtt_topic_info_nuki_hub_latest, latestVersion, true);
+
+                if(strcmp(latestVersion, _preferences->getString(preference_latest_version).c_str()) != 0)
                 {
-                    HTTPClient https;
-                    https.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-                    https.useHTTP10(true);
-
-                    if (https.begin(*client, GITHUB_OTA_MANIFEST_URL))
-                    {
-                        int httpResponseCode = https.GET();
-
-                        if (httpResponseCode == HTTP_CODE_OK || httpResponseCode == HTTP_CODE_MOVED_PERMANENTLY)
-                        {
-                            DeserializationError jsonError = deserializeJson(doc, https.getStream());
-
-                            if (!jsonError)
-                            {
-                                otaManifestSuccess = true;
-                            }
-                        }
-                    }
-                    https.end();
+                    _preferences->putString(preference_latest_version, latestVersion);
                 }
-                delete client;
+
+                _updateCheckFailures = 0;
+                _nextUpdateCheckTs = ts + 86400000;
             }
-
-            if (otaManifestSuccess)
+            else
             {
-                String currentVersion = NUKI_HUB_VERSION;
+                int64_t retryDelay = 300000LL << _updateCheckFailures;
 
-                if(atof(doc["release"]["version"]) >= atof(currentVersion.c_str()))
+                if(retryDelay < 86400000)
                 {
-                    _latestVersion = doc["release"]["fullversion"];
-                }
-                else if(currentVersion.indexOf("beta") > 0)
-                {
-                    _latestVersion = doc["beta"]["fullversion"];
-                }
-                else if(currentVersion.indexOf("master") > 0)
-                {
-                    _latestVersion = doc["master"]["fullversion"];
+                    _updateCheckFailures++;
                 }
                 else
                 {
-                    _latestVersion = doc["release"]["fullversion"];
+                    retryDelay = 86400000;
                 }
 
-                publishString(_maintenancePathPrefix, mqtt_topic_info_nuki_hub_latest, _latestVersion, true);
+                Log->print("Update check failed, retrying in ");
+                Log->print((int)(retryDelay / 60000));
+                Log->println(" minutes");
 
-                if(strcmp(_latestVersion, _preferences->getString(preference_latest_version).c_str()) != 0)
-                {
-                    _preferences->putString(preference_latest_version, _latestVersion);
-                }
+                _nextUpdateCheckTs = ts + retryDelay;
             }
         }
     }
@@ -690,6 +654,10 @@ void NukiNetwork::onMqttConnect(const bool &sessionPresent)
 void NukiNetwork::onMqttDisconnect(const espMqttClientTypes::DisconnectReason &reason)
 {
     _connectReplyReceived = false;
+    if(mqttLogger != nullptr)
+    {
+        mqttLogger->noteDisconnect();
+    }
     Log->print("MQTT disconnected. Reason: ");
     switch(reason)
     {
@@ -767,9 +735,27 @@ bool NukiNetwork::reconnect(bool force)
 
         _device->mqttSetWill(_mqttConnectionStateTopic, 1, true, _lastWillPayload);
         _device->mqttSetServer(_mqttBrokerAddr, _mqttPort);
+
+        int64_t teardownTimeout = espMillis() + 5000;
+
+        while(!_device->mqttDisconnected() && espMillis() < teardownTimeout)
+        {
+            espDelayAck(50);
+            _device->update();
+        }
+
+        if(!_device->mqttDisconnected())
+        {
+            Log->println("MQTT client still shutting down the previous connection, forcing it");
+            _device->mqttDisconnect(true);
+            espDelayAck(100);
+            _device->update();
+        }
+
+        int64_t connectTs = espMillis();
         _device->mqttConnect();
 
-        int64_t timeout = espMillis() + 60000;
+        int64_t timeout = connectTs + 60000;
 
         while(!_connectReplyReceived && espMillis() < timeout)
         {
@@ -778,6 +764,11 @@ bool NukiNetwork::reconnect(bool force)
             if(_keepAliveCallback != nullptr)
             {
                 _keepAliveCallback();
+            }
+            if(espMillis() > connectTs + 1000 && _device->mqttDisconnected())
+            {
+                Log->println("MQTT connect attempt ended without a reply");
+                break;
             }
         }
 
@@ -795,44 +786,24 @@ bool NukiNetwork::reconnect(bool force)
 
                 if(_preferences->getBool(preference_reset_mqtt_topics, false))
                 {
-                    char mqttLockPath[181] = {0};
-                    char mqttOpenerPath[181] = {0};
-                    char mqttOldOpenerPath[181] = {0};
-                    char mqttOldOpenerPath2[181] = {0};
+                    char mqttLockPath[200] = {0};
+                    char mqttOpenerPath[200] = {0};
+                    char mqttOldOpenerPath[200] = {0};
+                    char mqttOldOpenerPath2[200] = {0};
                     String mqttPath = _preferences->getString(preference_mqtt_lock_path, "");
                     mqttPath.concat("/lock");
-
-                    size_t len = mqttPath.length();
-                    for(int i=0; i < len; i++)
-                    {
-                        mqttLockPath[i] = mqttPath.charAt(i);
-                    }
+                    copyBounded(mqttLockPath, mqttPath, sizeof(mqttLockPath), "MQTT lock path");
 
                     mqttPath = _preferences->getString(preference_mqtt_lock_path, "");
                     mqttPath.concat("/opener");
-
-                    len = mqttPath.length();
-                    for(int i=0; i < len; i++)
-                    {
-                        mqttOpenerPath[i] = mqttPath.charAt(i);
-                    }
+                    copyBounded(mqttOpenerPath, mqttPath, sizeof(mqttOpenerPath), "MQTT opener path");
 
                     mqttPath = _preferences->getString(preference_mqtt_opener_path, "");
-
-                    len = mqttPath.length();
-                    for(int i=0; i < len; i++)
-                    {
-                        mqttOldOpenerPath[i] = mqttPath.charAt(i);
-                    }
+                    copyBounded(mqttOldOpenerPath, mqttPath, sizeof(mqttOldOpenerPath), "MQTT old opener path");
 
                     mqttPath = _preferences->getString(preference_mqtt_opener_path, "");
                     mqttPath.concat("/lock");
-
-                    len = mqttPath.length();
-                    for(int i=0; i < len; i++)
-                    {
-                        mqttOldOpenerPath2[i] = mqttPath.charAt(i);
-                    }
+                    copyBounded(mqttOldOpenerPath2, mqttPath, sizeof(mqttOldOpenerPath2), "MQTT old opener path");
 
                     MqttTopics mqttTopics;
 
@@ -843,7 +814,7 @@ bool NukiNetwork::reconnect(bool force)
                         removeTopic(_maintenancePathPrefix, topic);
                         removeTopic(mqttLockPath, topic);
                         removeTopic(mqttOpenerPath, topic);
-                        if (len > 5)
+                        if (strlen(mqttOldOpenerPath2) > 5) // an old opener path is configured (beyond "/lock")
                         {
                             removeTopic(mqttOldOpenerPath, topic);
                             removeTopic(mqttOldOpenerPath2, topic);
@@ -857,8 +828,17 @@ bool NukiNetwork::reconnect(bool force)
 
                 if(_preferences->getBool(preference_mqtt_hass_enabled, false))
                 {
-                    setupHASS(0, 0, {0}, {0}, {0}, false, false);
-                    _haSetupDone = true;
+                    _hassStatusTopicDefault = "homeassistant/status";
+                    _subscribedTopics.push_back(_hassStatusTopicDefault);
+                    _hassStatusTopic = _preferences->getString(preference_mqtt_hass_discovery, "");
+                    if(_hassStatusTopic.length() > 0)
+                    {
+                        _hassStatusTopic.concat("/status");
+                    }
+                    if(_hassStatusTopic.length() > 0 && _hassStatusTopic != _hassStatusTopicDefault)
+                    {
+                        _subscribedTopics.push_back(_hassStatusTopic);
+                    }
                 }
 
                 initTopic(_maintenancePathPrefix, mqtt_topic_reset, "0");
@@ -900,6 +880,11 @@ bool NukiNetwork::reconnect(bool force)
                 subscribe(topic.c_str(), MQTT_QOS_LEVEL);
             }
 
+            if(_haEnabled)
+            {
+                _hassPending |= 7;
+            }
+
             publishString(_maintenancePathPrefix, mqtt_topic_mqtt_connection_state, "online", true);
             publishString(_maintenancePathPrefix, mqtt_topic_info_nuki_hub_ip, _device->localIP().c_str(), true);
 
@@ -936,30 +921,10 @@ void NukiNetwork::initTopic(const char *prefix, const char *path, const char *va
     _initTopics[pathStr] = valueStr;
 }
 
-void NukiNetwork::buildMqttPath(const char *path, char *outPath)
+void NukiNetwork::buildMqttPath(const char* path, char* outPath)
 {
-    int offset = 0;
-    char inPath[181] = {0};
-
-    memcpy(inPath, _nukiHubPath, sizeof(_nukiHubPath));
-
-    for(const char& c : inPath)
-    {
-        if(c == 0x00)
-        {
-            break;
-        }
-        outPath[offset] = c;
-        ++offset;
-    }
-    int i=0;
-    while(outPath[i] != 0x00)
-    {
-        outPath[offset] = path[i];
-        ++i;
-        ++offset;
-    }
-    outPath[i+1] = 0x00;
+    strcpy(outPath, _nukiHubPath);
+    strcat(outPath, path);
 }
 
 void NukiNetwork::buildMqttPath(char* outPath, std::initializer_list<const char*> paths)
@@ -995,16 +960,26 @@ void NukiNetwork::registerMqttReceiver(MqttReceiver* receiver)
 
 void NukiNetwork::onMqttDataReceivedCallback(const espMqttClientTypes::MessageProperties& properties, const char* topic, const uint8_t* payload, size_t len, size_t index, size_t total)
 {
-    uint8_t value[800] = {0};
+    static uint8_t value[800] = {0};
 
-    size_t l = min(len, sizeof(value)-1);
-
-    for(int i=0; i<l; i++)
+    if(index == 0)
     {
-        value[i] = payload[i];
+        memset(value, 0, sizeof(value));
     }
 
-    _inst->onMqttDataReceived(properties, topic, value, len, index, total);
+    for(size_t i = 0; i < len && index + i < sizeof(value) - 1; i++)
+    {
+        value[index + i] = payload[i];
+    }
+
+    if(index + len < total)
+    {
+        return;
+    }
+
+    size_t complete = min(total, sizeof(value) - 1);
+    size_t start = 0;
+    _inst->onMqttDataReceived(properties, topic, value, complete, start, total);
 }
 
 void NukiNetwork::onMqttDataReceived(const espMqttClientTypes::MessageProperties& properties, const char* topic, const uint8_t* payload, size_t& len, size_t& index, size_t& total)
@@ -1028,6 +1003,18 @@ void NukiNetwork::onMqttDataReceived(const char* topic, byte* payload, const uns
 {
     char* data = (char*)payload;
 
+    if((_hassStatusTopicDefault.length() > 0 && strcmp(topic, _hassStatusTopicDefault.c_str()) == 0) || (_hassStatusTopic.length() > 0 && strcmp(topic, _hassStatusTopic.c_str()) == 0))
+    {
+        if(strcmp(data, "online") == 0 && !mqttRecentlyConnected())
+        {
+            Log->println("Home Assistant came online, publishing the discovery again.");
+            _hadiscovery->requestRefresh();
+            _hassRefreshTs = espMillis() + 5000 + (esp_random() % 10000);
+            _hassPending |= 7;
+        }
+        return;
+    }
+
     if(comparePrefixedPath(topic, mqtt_topic_reset) && strcmp(data, "1") == 0 && !mqttRecentlyConnected())
     {
         Log->println("Restart requested via MQTT.");
@@ -1039,100 +1026,37 @@ void NukiNetwork::onMqttDataReceived(const char* topic, byte* payload, const uns
     {
         Log->println("Update requested via MQTT.");
 
-        bool otaManifestSuccess = false;
         JsonDocument doc;
 
-        NetworkClientSecure *client = new NetworkClientSecure;
-        if (client)
+        if (fetchOtaManifest(doc, 5000))
         {
-            client->setCACertBundle(x509_crt_imported_bundle_bin_start, x509_crt_imported_bundle_bin_end - x509_crt_imported_bundle_bin_start);
+            const char* channel = otaChannel(doc);
+            const char* channelName = strcmp(channel, "beta") == 0 ? "beta" : strcmp(channel, "master") == 0 ? "development" : "release";
+            OtaImage target = OtaImages::updateTarget(_preferences, _networkDeviceType == NetworkDeviceType::GL_S10);
+            String updaterUrl = OtaImages::url(channel, target, true);
+            String mainUrl = OtaImages::url(channel, target, false);
+
+            if(strcmp(NUKI_HUB_VERSION, doc[channel]["fullversion"] | "") == 0 && strcmp(NUKI_HUB_BUILD, doc[channel]["build"] | "") == 0 && strcmp(NUKI_HUB_DATE, doc[channel]["time"] | "") == 0)
             {
-                HTTPClient https;
-                https.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-                https.useHTTP10(true);
-
-                if (https.begin(*client, GITHUB_OTA_MANIFEST_URL))
-                {
-                    int httpResponseCode = https.GET();
-
-                    if (httpResponseCode == HTTP_CODE_OK || httpResponseCode == HTTP_CODE_MOVED_PERMANENTLY)
-                    {
-                        DeserializationError jsonError = deserializeJson(doc, https.getStream());
-
-                        if (!jsonError)
-                        {
-                            otaManifestSuccess = true;
-                        }
-                    }
-                }
-                https.end();
-            }
-            delete client;
-        }
-
-        if (otaManifestSuccess)
-        {
-            String currentVersion = NUKI_HUB_VERSION;
-
-            if(atof(doc["release"]["version"]) >= atof(currentVersion.c_str()))
-            {
-                if(strcmp(NUKI_HUB_VERSION, doc["release"]["fullversion"].as<const char*>()) == 0 && strcmp(NUKI_HUB_BUILD, doc["release"]["build"].as<const char*>()) == 0 && strcmp(NUKI_HUB_DATE, doc["release"]["time"].as<const char*>()) == 0)
-                {
-                    Log->println("Nuki Hub is already on the latest release version, OTA update aborted.");
-                }
-                else
-                {
-                    _preferences->putString(preference_ota_updater_url, GITHUB_LATEST_UPDATER_BINARY_URL);
-                    _preferences->putString(preference_ota_main_url, GITHUB_LATEST_RELEASE_BINARY_URL);
-                    Log->println("Updating to latest release version.");
-                    espDelayAck(200);
-                    restartEsp(RestartReason::OTAReboot);
-                }
-            }
-            else if(currentVersion.indexOf("beta") > 0)
-            {
-                if(strcmp(NUKI_HUB_VERSION, doc["beta"]["fullversion"].as<const char*>()) == 0 && strcmp(NUKI_HUB_BUILD, doc["beta"]["build"].as<const char*>()) == 0 && strcmp(NUKI_HUB_DATE, doc["beta"]["time"].as<const char*>()) == 0)
-                {
-                    Log->println("Nuki Hub is already on the latest beta version, OTA update aborted.");
-                }
-                else
-                {
-                    _preferences->putString(preference_ota_updater_url, GITHUB_BETA_UPDATER_BINARY_URL);
-                    _preferences->putString(preference_ota_main_url, GITHUB_BETA_RELEASE_BINARY_URL);
-                    Log->println("Updating to latest beta version.");
-                    espDelayAck(200);
-                    restartEsp(RestartReason::OTAReboot);
-                }
-            }
-            else if(currentVersion.indexOf("master") > 0)
-            {
-                if(strcmp(NUKI_HUB_VERSION, doc["master"]["fullversion"].as<const char*>()) == 0 && strcmp(NUKI_HUB_BUILD, doc["master"]["build"].as<const char*>()) == 0 && strcmp(NUKI_HUB_DATE, doc["master"]["time"].as<const char*>()) == 0)
-                {
-                    Log->println("Nuki Hub is already on the latest development version, OTA update aborted.");
-                }
-                else
-                {
-                    _preferences->putString(preference_ota_updater_url, GITHUB_MASTER_UPDATER_BINARY_URL);
-                    _preferences->putString(preference_ota_main_url, GITHUB_MASTER_RELEASE_BINARY_URL);
-                    Log->println("Updating to latest developmemt version.");
-                    espDelayAck(200);
-                    restartEsp(RestartReason::OTAReboot);
-                }
+                Log->print("Nuki Hub is already on the latest ");
+                Log->print(channelName);
+                Log->println(" version, OTA update aborted.");
             }
             else
             {
-                if(strcmp(NUKI_HUB_VERSION, doc["release"]["fullversion"].as<const char*>()) == 0 && strcmp(NUKI_HUB_BUILD, doc["release"]["build"].as<const char*>()) == 0 && strcmp(NUKI_HUB_DATE, doc["release"]["time"].as<const char*>()) == 0)
+                _preferences->putString(preference_ota_updater_url, updaterUrl);
+                _preferences->putString(preference_ota_main_url, mainUrl);
+                Log->print("Updating to latest ");
+                Log->print(channelName);
+                Log->println(" version.");
+                if(target != OtaImages::current())
                 {
-                    Log->println("Nuki Hub is already on the latest release version, OTA update aborted.");
+                    Log->print("Switching to the ");
+                    Log->print(OtaImages::label(target));
+                    Log->println(" image.");
                 }
-                else
-                {
-                    _preferences->putString(preference_ota_updater_url, GITHUB_LATEST_UPDATER_BINARY_URL);
-                    _preferences->putString(preference_ota_main_url, GITHUB_LATEST_RELEASE_BINARY_URL);
-                    Log->println("Updating to latest release version.");
-                    espDelayAck(200);
-                    restartEsp(RestartReason::OTAReboot);
-                }
+                espDelayAck(200);
+                restartEsp(RestartReason::OTAReboot);
             }
         }
         else
@@ -1454,9 +1378,89 @@ void NukiNetwork::publishString(const char* prefix, const char *topic, const cha
     publish(prefix, topic, value, retain);
 }
 
+void NukiNetwork::publishLatestVersion(const char* version)
+{
+    if(_device->mqttConnected())
+    {
+        publishString(_maintenancePathPrefix, mqtt_topic_info_nuki_hub_latest, version, true);
+    }
+}
+
+bool NukiNetwork::fetchOtaManifest(JsonDocument& doc, uint16_t timeout)
+{
+    bool success = false;
+
+    NetworkClientSecure *client = new NetworkClientSecure;
+    if (client)
+    {
+        client->setCACertBundle(x509_crt_imported_bundle_bin_start, x509_crt_imported_bundle_bin_end - x509_crt_imported_bundle_bin_start);
+        {
+            HTTPClient https;
+            https.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+            https.setTimeout(timeout);
+            https.useHTTP10(true);
+
+            if (https.begin(*client, GITHUB_OTA_MANIFEST_URL))
+            {
+                int httpResponseCode = https.GET();
+
+                if (httpResponseCode == HTTP_CODE_OK || httpResponseCode == HTTP_CODE_MOVED_PERMANENTLY)
+                {
+                    DeserializationError jsonError = deserializeJson(doc, https.getStream());
+
+                    if (!jsonError)
+                    {
+                        success = true;
+                    }
+                    else
+                    {
+                        Log->print("OTA manifest: failed to parse, ");
+                        Log->println(jsonError.c_str());
+                    }
+                }
+                else
+                {
+                    Log->print("OTA manifest: failed to retrieve, HTTP code ");
+                    Log->println(httpResponseCode);
+                }
+            }
+            else
+            {
+                Log->println("OTA manifest: failed to connect to GitHub");
+            }
+            https.end();
+        }
+        delete client;
+    }
+    else
+    {
+        Log->println("OTA manifest: failed to allocate secure client");
+    }
+
+    return success;
+}
+
+const char* NukiNetwork::otaChannel(JsonDocument& doc)
+{
+    if(strtoul(doc["release"]["version_int"] | "0", nullptr, 10) >= NUKI_HUB_VERSION_INT)
+    {
+        return "release";
+    }
+    else if(strstr(NUKI_HUB_VERSION, "beta") != nullptr)
+    {
+        return "beta";
+    }
+    else if(strstr(NUKI_HUB_VERSION, "master") != nullptr)
+    {
+        return "master";
+    }
+
+    return "release";
+}
+
 void NukiNetwork::publish(const char* prefix, const char *topic, const char *value, bool retain)
 {
-    char path[200] = {0};
+    char path[500] = {0};
     buildMqttPath(path, { prefix, topic });
     _device->mqttPublish(path, MQTT_QOS_LEVEL, retain, value);
 }
@@ -1478,9 +1482,36 @@ void NukiNetwork::removeTopic(const String& mqttPath, const String& mqttTopic)
 #endif
 }
 
+bool NukiNetwork::takeHassRefresh(int type)
+{
+    uint8_t bit = 1 << type;
+    if(!(_hassPending & bit) || espMillis() < _hassRefreshTs || !_device->mqttConnected())
+    {
+        return false;
+    }
+    _hassPending &= ~bit;
+    return true;
+}
+
 void NukiNetwork::setupHASS(int type, uint32_t nukiId, char* nukiName, const char* firmwareVersion, const char* hardwareVersion, bool hasDoorSensor, bool hasKeypad)
 {
-    _hadiscovery->setupHASS(type, nukiId, nukiName, firmwareVersion, hardwareVersion, hasDoorSensor, hasKeypad);
+    if(!_device->mqttConnected())
+    {
+        _hassPending |= (1 << type);
+        return;
+    }
+
+    if(_hadiscovery->setupHASS(type, nukiId, nukiName, firmwareVersion, hardwareVersion, hasDoorSensor, hasKeypad))
+    {
+        _hassRetryDelay = 10000;
+    }
+    else
+    {
+        uint32_t delay = _hassRetryDelay;
+        _hassRefreshTs = espMillis() + delay;
+        _hassRetryDelay = delay < 300000 ? delay * 2 : 600000;
+        _hassPending |= (1 << type);
+    }
 }
 
 void NukiNetwork::disableHASS()
@@ -1501,7 +1532,7 @@ void NukiNetwork::publishHassTopic(const String& mqttDeviceType,
                                    const String& stateClass,
                                    const String& entityCat,
                                    const String& commandTopic,
-                                   std::vector<std::pair<char*, char*>> additionalEntries
+                                   const std::vector<std::pair<const char*, const char*>>& additionalEntries
                                   )
 {
     _hadiscovery->publishHassTopic(mqttDeviceType, mqttDeviceName, uidString, uidStringPostfix, displayName, name, baseTopic, stateTopic, deviceType, deviceClass, stateClass, entityCat, commandTopic, additionalEntries);
@@ -1716,10 +1747,8 @@ const uint16_t NukiNetwork::subscribe(const char *topic, uint8_t qos)
 
 const bool NukiNetwork::comparePrefixedPath(const char *fullPath, const char *subPath)
 {
-    char prefixedPath[500];
-    buildMqttPath(subPath, prefixedPath);
-
-    return strcmp(fullPath, prefixedPath) == 0;
+    const size_t prefixLength = strlen(_nukiHubPath);
+    return strncmp(fullPath, _nukiHubPath, prefixLength) == 0 && strcmp(fullPath + prefixLength, subPath) == 0;
 }
 
 void NukiNetwork::addReconnectedCallback(std::function<void()> reconnectedCallback)

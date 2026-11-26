@@ -66,9 +66,15 @@
 
 // CHANGE DOES NOT REQUIRE REBOOT TO TAKE EFFECT
 #define preference_find_best_rssi (char*)"nwbestrssi"
+#define preference_wifi_power_save_disabled (char*)"nwpsdis"
+#define preference_wifi_preferred_bssid (char*)"nwprefbssid"
+#define preference_bridge_api_enabled (char*)"bridgeApi"
+#define preference_bridge_api_token (char*)"bridgeToken"
+#define preference_bridge_api_callbacks (char*)"bridgeCb"
 #define preference_auth_max_entries (char*)"authmaxentry"
 #define preference_auth_info_enabled (char*)"authInfoEna"
 #define preference_auth_topic_per_entry (char*)"authPerEntry"
+#define preference_auth_ha_by_auth_id (char*)"authHaById"
 #define preference_authlog_max_entries (char*)"authmaxentry"
 #define preference_keypad_max_entries (char*)"kpmaxentry"
 #define preference_timecontrol_max_entries (char*)"tcmaxentry"
@@ -85,6 +91,7 @@
 #define preference_enable_bootloop_reset (char*)"enabtlprst"
 #define preference_keypad_info_enabled (char*)"kpInfoEnabled"
 #define preference_keypad_topic_per_entry (char*)"kpPerEntry"
+#define preference_keypad_ha_by_code_id (char*)"kpHaCodeId"
 #define preference_keypad_publish_code (char*)"kpPubCode"
 #define preference_timecontrol_topic_per_entry (char*)"tcPerEntry"
 #define preference_timecontrol_info_enabled (char*)"tcInfoEnabled"
@@ -103,9 +110,12 @@
 #define preference_opener_continuous_mode (char*)"openercont"
 #define preference_rssi_publish_interval (char*)"rssipb"
 #define preference_network_timeout (char*)"nettmout"
+#define preference_mqtt_keepalive (char*)"mqttka"
 #define preference_restart_on_disconnect (char*)"restdisc"
 #define preference_publish_debug_info (char*)"pubdbg"
 #define preference_enable_debug_mode (char*)"enadbg"
+#define preference_setup_hidden (char*)"stphid"
+#define preference_ota_image_keep (char*)"otaimgkp"
 #define preference_official_hybrid_actions (char*)"hybridAct"
 #define preference_official_hybrid_retry (char*)"hybridRtry"
 #define preference_keypad_check_code_enabled (char*)"kpChkEna"
@@ -125,6 +135,7 @@
 #define preference_debug_readable_data (char*)"dbgReadData"
 #define preference_debug_hex_data (char*)"dbgHexData"
 #define preference_debug_command (char*)"dbgCommand"
+#define preference_debug_mqtt_client (char*)"dbgMqttCl"
 #define preference_update_time (char*)"updateTime"
 #define preference_cred_user (char*)"crdusr"
 #define preference_cred_password (char*)"crdpass"
@@ -246,17 +257,21 @@ inline void initPreferences(Preferences* preferences)
         preferences->putBool(preference_opener_continuous_mode, false);
         preferences->putBool(preference_official_hybrid_enabled, false);
         preferences->putBool(preference_official_hybrid_actions, false);
-        preferences->putBool(preference_official_hybrid_retry, false);
+        preferences->putBool(preference_official_hybrid_retry, true);
         preferences->putBool(preference_hybrid_reboot_on_disconnect, false);
-        preferences->putBool(preference_disable_non_json, false);
+        preferences->putBool(preference_disable_non_json, true);
         preferences->putBool(preference_update_from_mqtt, false);
         preferences->putBool(preference_ip_dhcp_enabled, true);
         preferences->putBool(preference_enable_bootloop_reset, false);
         preferences->putBool(preference_show_secrets, false);
         preferences->putBool(preference_find_best_rssi, true);
+        preferences->putBool(preference_wifi_power_save_disabled, false);
+        preferences->putBool(preference_bridge_api_enabled, false);
         preferences->putBool(preference_conf_info_enabled, true);
         preferences->putBool(preference_keypad_info_enabled, false);
         preferences->putBool(preference_keypad_topic_per_entry, false);
+        preferences->putBool(preference_keypad_ha_by_code_id, false);
+        preferences->putBool(preference_auth_ha_by_auth_id, false);
         preferences->putBool(preference_keypad_publish_code, false);
         preferences->putBool(preference_keypad_control_enabled, false);
         preferences->putBool(preference_timecontrol_info_enabled, false);
@@ -272,6 +287,7 @@ inline void initPreferences(Preferences* preferences)
         preferences->putBool(preference_debug_readable_data, false);
         preferences->putBool(preference_debug_hex_data, false);
         preferences->putBool(preference_debug_command, false);
+        preferences->putBool(preference_debug_mqtt_client, false);
         preferences->putBool(preference_retain_gpio, false);
         preferences->putBool(preference_enable_debug_mode, false);
         preferences->putBool(preference_cred_duo_enabled, false);
@@ -293,6 +309,7 @@ inline void initPreferences(Preferences* preferences)
         preferences->putInt(preference_ssd1306_second_scl, -1);
         preferences->putInt(preference_ssd1306_second_address, 60);
         preferences->putInt(preference_mqtt_broker_port, 1883);
+        preferences->putInt(preference_setup_hidden, 0);
         preferences->putInt(preference_buffer_size, CHAR_BUFFER_SIZE);
         preferences->putInt(preference_task_size_network, NETWORK_TASK_SIZE);
         preferences->putInt(preference_task_size_nuki, NUKI_TASK_SIZE);
@@ -304,6 +321,7 @@ inline void initPreferences(Preferences* preferences)
         preferences->putInt(preference_query_interval_hybrid_lockstate, 600);
         preferences->putInt(preference_rssi_publish_interval, 60);
         preferences->putInt(preference_network_timeout, 60);
+        preferences->putInt(preference_mqtt_keepalive, 60);
         preferences->putInt(preference_command_nr_of_retries, 3);
         preferences->putInt(preference_command_retry_delay, 100);
         preferences->putInt(preference_restart_ble_beacon_lost, 60);
@@ -581,45 +599,46 @@ private:
         preference_lock_max_timecontrol_entry_count, preference_opener_max_timecontrol_entry_count, preference_enable_bootloop_reset,
         preference_mqtt_hass_discovery, preference_mqtt_hass_cu_url, preference_buffer_size, preference_ip_dhcp_enabled, preference_ip_address,
         preference_ip_subnet, preference_ip_gateway, preference_ip_dns_server, preference_network_hardware, preference_http_auth_type, preference_lock_gemini_pin,
-        preference_rssi_publish_interval, preference_hostname, preference_network_timeout, preference_restart_on_disconnect, preference_hybrid_reboot_on_disconnect,
-        preference_restart_ble_beacon_lost, preference_query_interval_lockstate, preference_timecontrol_topic_per_entry, preference_keypad_topic_per_entry,
+        preference_rssi_publish_interval, preference_hostname, preference_network_timeout, preference_mqtt_keepalive, preference_restart_on_disconnect, preference_hybrid_reboot_on_disconnect,
+        preference_restart_ble_beacon_lost, preference_query_interval_lockstate, preference_timecontrol_topic_per_entry, preference_keypad_topic_per_entry, preference_keypad_ha_by_code_id,
         preference_query_interval_configuration, preference_query_interval_battery, preference_query_interval_keypad, preference_keypad_control_enabled,
         preference_keypad_info_enabled, preference_keypad_publish_code, preference_timecontrol_control_enabled, preference_timecontrol_info_enabled, preference_conf_info_enabled,
         preference_register_as_app, preference_register_opener_as_app, preference_command_nr_of_retries, preference_command_retry_delay, preference_cred_user,
         preference_cred_password, preference_disable_non_json, preference_publish_authdata, preference_publish_debug_info, preference_mqtt_ssl_enabled, preference_enable_debug_mode,
         preference_official_hybrid_enabled, preference_query_interval_hybrid_lockstate, preference_official_hybrid_actions, preference_official_hybrid_retry,
         preference_task_size_network, preference_task_size_nuki, preference_authlog_max_entries, preference_keypad_max_entries, preference_timecontrol_max_entries,
-        preference_update_from_mqtt, preference_show_secrets, preference_ble_tx_power, preference_webserial_enabled, preference_find_best_rssi, preference_lock_gemini_enabled,
+        preference_update_from_mqtt, preference_show_secrets, preference_ble_tx_power, preference_webserial_enabled, preference_find_best_rssi, preference_wifi_power_save_disabled, preference_wifi_preferred_bssid, preference_bridge_api_enabled, preference_bridge_api_token, preference_bridge_api_callbacks, preference_lock_gemini_enabled,
         preference_network_custom_mdc, preference_network_custom_clk, preference_network_custom_phy, preference_network_custom_addr, preference_network_custom_irq,
         preference_network_custom_rst, preference_network_custom_cs, preference_network_custom_sck, preference_network_custom_miso, preference_network_custom_mosi,
         preference_network_custom_pwr, preference_network_custom_mdio, preference_lock_max_auth_entry_count, preference_opener_max_auth_entry_count,
-        preference_auth_control_enabled, preference_auth_topic_per_entry, preference_auth_info_enabled, preference_auth_max_entries, preference_wifi_ssid, preference_wifi_pass,
+        preference_auth_control_enabled, preference_auth_topic_per_entry, preference_auth_ha_by_auth_id, preference_auth_info_enabled, preference_auth_max_entries, preference_wifi_ssid, preference_wifi_pass,
         preference_keypad_check_code_enabled, preference_disable_network_not_connected, preference_mqtt_hass_enabled, preference_hass_device_discovery, preference_retain_gpio,
-        preference_debug_connect, preference_debug_communication, preference_debug_readable_data, preference_debug_hex_data, preference_debug_command,
+        preference_debug_connect, preference_debug_communication, preference_debug_readable_data, preference_debug_hex_data, preference_debug_command, preference_debug_mqtt_client,
         preference_lock_force_id, preference_lock_force_doorsensor, preference_lock_force_keypad, preference_opener_force_id, preference_opener_force_keypad, preference_nukihub_id,
         preference_cred_duo_host, preference_cred_duo_ikey, preference_cred_duo_skey, preference_cred_duo_user, preference_cred_duo_enabled, preference_https_fqdn, preference_bypass_proxy,
         preference_cred_session_lifetime, preference_cred_session_lifetime_remember, preference_cred_session_lifetime_duo, preference_cred_session_lifetime_duo_remember,
         preference_cred_duo_approval, preference_cred_bypass_boot_btn_enabled, preference_cred_bypass_gpio_high, preference_cred_bypass_gpio_low, preference_publish_config,
         preference_config_from_mqtt, preference_totp_secret, preference_cred_session_lifetime_totp, preference_cred_session_lifetime_totp_remember, preference_bypass_secret,
-        preference_admin_secret, preference_ble_general_timeout, preference_ble_command_timeout, preference_force_hosted_update, preference_ble_presence
+        preference_admin_secret, preference_ble_general_timeout, preference_ble_command_timeout, preference_force_hosted_update, preference_setup_hidden,
+        preference_ota_image_keep, preference_ble_presence
     };
     std::vector<char*> _redact =
     {
         preference_mqtt_user, preference_mqtt_password, preference_cred_user, preference_cred_password, preference_nuki_id_lock, preference_nuki_id_opener, preference_wifi_pass,
         preference_lock_gemini_pin, preference_cred_duo_host, preference_cred_duo_ikey, preference_cred_duo_skey, preference_cred_duo_user, preference_bypass_proxy,
-        preference_totp_secret, preference_bypass_secret, preference_admin_secret
+        preference_totp_secret, preference_bypass_secret, preference_admin_secret, preference_bridge_api_token
     };
     std::vector<char*> _boolPrefs =
     {
         preference_started_before, preference_mqtt_log_enabled, preference_check_updates, preference_lock_enabled, preference_opener_enabled, preference_opener_continuous_mode,
-        preference_timecontrol_topic_per_entry, preference_keypad_topic_per_entry, preference_enable_bootloop_reset, preference_webserver_enabled, preference_update_time,
+        preference_timecontrol_topic_per_entry, preference_keypad_topic_per_entry, preference_keypad_ha_by_code_id, preference_enable_bootloop_reset, preference_webserver_enabled, preference_update_time,
         preference_restart_on_disconnect, preference_keypad_control_enabled, preference_keypad_info_enabled, preference_keypad_publish_code, preference_show_secrets,
         preference_timecontrol_control_enabled, preference_timecontrol_info_enabled, preference_register_as_app, preference_register_opener_as_app, preference_ip_dhcp_enabled,
         preference_publish_authdata, preference_publish_debug_info, preference_official_hybrid_enabled, preference_mqtt_hass_enabled, preference_retain_gpio,
         preference_official_hybrid_actions, preference_official_hybrid_retry, preference_conf_info_enabled, preference_disable_non_json, preference_update_from_mqtt,
-        preference_auth_control_enabled, preference_auth_topic_per_entry, preference_auth_info_enabled, preference_webserial_enabled, preference_hass_device_discovery,
-        preference_keypad_check_code_enabled, preference_disable_network_not_connected, preference_find_best_rssi, preference_cred_bypass_boot_btn_enabled,
-        preference_debug_connect, preference_debug_communication, preference_debug_readable_data, preference_debug_hex_data, preference_debug_command,
+        preference_auth_control_enabled, preference_auth_topic_per_entry, preference_auth_ha_by_auth_id, preference_auth_info_enabled, preference_webserial_enabled, preference_hass_device_discovery,
+        preference_keypad_check_code_enabled, preference_disable_network_not_connected, preference_find_best_rssi, preference_wifi_power_save_disabled, preference_bridge_api_enabled, preference_cred_bypass_boot_btn_enabled,
+        preference_debug_connect, preference_debug_communication, preference_debug_readable_data, preference_debug_hex_data, preference_debug_command, preference_debug_mqtt_client,
         preference_lock_force_id, preference_lock_force_doorsensor, preference_lock_force_keypad, preference_opener_force_id, preference_opener_force_keypad, preference_mqtt_ssl_enabled,
         preference_hybrid_reboot_on_disconnect, preference_lock_gemini_enabled, preference_enable_debug_mode, preference_cred_duo_enabled, preference_cred_duo_approval,
         preference_publish_config, preference_config_from_mqtt, preference_force_hosted_update, preference_ssd1306_enabled, preference_ssd1306_second_enabled,
@@ -635,7 +654,7 @@ private:
         preference_config_version, preference_mqtt_broker_port, preference_command_retry_delay, preference_query_interval_hybrid_lockstate,
         preference_lock_pin_status, preference_opener_pin_status, preference_lock_max_keypad_code_count, preference_opener_max_keypad_code_count,
         preference_lock_max_timecontrol_entry_count, preference_opener_max_timecontrol_entry_count, preference_buffer_size, preference_network_hardware,
-        preference_rssi_publish_interval, preference_network_timeout, preference_restart_ble_beacon_lost, preference_query_interval_lockstate,
+        preference_rssi_publish_interval, preference_network_timeout, preference_mqtt_keepalive, preference_restart_ble_beacon_lost, preference_query_interval_lockstate,
         preference_query_interval_configuration, preference_query_interval_battery, preference_query_interval_keypad, preference_command_nr_of_retries,
         preference_task_size_network, preference_task_size_nuki, preference_authlog_max_entries, preference_keypad_max_entries, preference_timecontrol_max_entries,
         preference_ws2812_gpio, preference_ws2812_brightness, preference_ssd1306_sda, preference_ssd1306_scl, preference_ssd1306_address,
@@ -646,7 +665,7 @@ private:
         preference_network_custom_mosi, preference_network_custom_pwr, preference_network_custom_mdio, preference_http_auth_type,
         preference_cred_session_lifetime, preference_cred_session_lifetime_remember, preference_cred_session_lifetime_duo, preference_cred_session_lifetime_duo_remember,
         preference_cred_bypass_gpio_high, preference_cred_bypass_gpio_low, preference_cred_session_lifetime_totp, preference_cred_session_lifetime_totp_remember,
-        preference_ble_general_timeout, preference_ble_command_timeout
+        preference_ble_general_timeout, preference_ble_command_timeout, preference_setup_hidden
     };
     std::vector<char*> _uintPrefs =
     {
