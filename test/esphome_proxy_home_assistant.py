@@ -25,6 +25,13 @@ async def main():
     try:
         context = {"source": config_entries.SOURCE_USER}
         flow = hass.config_entries.flow
+        result = await flow.async_init("bermuda", context=context)
+        if result["type"] == "form":
+            result = await flow.async_configure(result["flow_id"], {})
+        assert result["type"] == "create_entry", result
+        bermuda = result["result"]
+        await hass.async_block_till_done()
+
         result = await flow.async_init("esphome", context=context)
         result = await flow.async_configure(result["flow_id"], {"host": "127.0.0.1", "port": 6053})
         assert result["type"] == "form" and result["step_id"] == "encryption_key", result
@@ -36,14 +43,20 @@ async def main():
                 await asyncio.sleep(0.2)
         await hass.async_block_till_done()
 
+        async with asyncio.timeout(15):
+            while True:
+                response = await hass.services.async_call("bermuda", "dump_devices", {},
+                                                          blocking=True, return_response=True)
+                if any(address.lower() == SCANNER.lower() for address in response):
+                    break
+                await asyncio.sleep(0.3)
+
         area = area_registry.async_get(hass).async_create("Front Door")
         devices = device_registry.async_get(hass)
         device, = device_registry.async_entries_for_config_entry(devices, esphome.entry_id)
         devices.async_update_device(device.id, area_id=area.id)
-        result = await flow.async_init("bermuda", context=context)
-        if result["type"] == "form":
-            result = await flow.async_configure(result["flow_id"], {})
-        assert result["type"] == "create_entry", result
+        # A scanner seen before assignment can retain stale area data in Bermuda.
+        assert await hass.config_entries.async_reload(bermuda.entry_id)
         await hass.async_block_till_done()
 
         async with asyncio.timeout(15):
@@ -60,7 +73,7 @@ async def main():
         await hass.config_entries.async_remove(esphome.entry_id)
         await hass.async_block_till_done()
         assert bluetooth.async_scanner_by_source(hass, SCANNER) is None
-        print("PASS: built-in ESPHome setup, Bluetooth registration, Bermuda iBeacon in Front Door, and removal")
+        print("PASS: live Bermuda area assignment and reload, iBeacon via ESPHome, and scanner removal")
     finally:
         await hass.async_stop()
 

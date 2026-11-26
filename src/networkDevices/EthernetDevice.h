@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ETH.h>
+#include <atomic>
 #include <cstdint>
 #include <hal/spi_types.h>
 #include <SPI.h>
@@ -61,7 +62,7 @@ private:
     void onDisconnected();
     void onNetworkEvent(arduino_event_id_t event, arduino_event_info_t info);
 
-    bool _connected = false;
+    std::atomic<bool> _connected = false;
     bool _hardwareInitialized = false;
     bool _useSpi = false;
 

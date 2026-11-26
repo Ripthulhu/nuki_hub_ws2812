@@ -30,4 +30,5 @@ struct Setting
     SettingEffect effect;
     bool needsPsram = false;
     int lowMemoryMax = 0;
+    bool isMfaPin = false;
 };

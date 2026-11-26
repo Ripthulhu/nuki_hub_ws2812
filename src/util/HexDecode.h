@@ -6,7 +6,7 @@
 
 inline bool decodeHex(const char* text, uint8_t* bytes, size_t size)
 {
-    if(std::strlen(text) != size * 2) return false;
+    if(text == nullptr || std::strlen(text) != size * 2) return false;
     const auto digit = [](char c) -> int
     {
         if(c >= '0' && c <= '9') return c - '0';
@@ -22,4 +22,18 @@ inline bool decodeHex(const char* text, uint8_t* bytes, size_t size)
         bytes[i] = (high << 4) | low;
     }
     return true;
+}
+
+struct PairingBytes
+{
+    uint8_t address[6];
+    uint8_t key[32];
+    uint8_t authorization[4];
+};
+
+inline bool decodePairing(const char* address, const char* key, const char* authorization, PairingBytes& bytes)
+{
+    return decodeHex(address, bytes.address, sizeof(bytes.address)) &&
+           decodeHex(key, bytes.key, sizeof(bytes.key)) &&
+           decodeHex(authorization, bytes.authorization, sizeof(bytes.authorization));
 }

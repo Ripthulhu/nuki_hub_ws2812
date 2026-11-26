@@ -5,18 +5,21 @@
 #include "Logger.h"
 #include "PreferencesKeys.h"
 #include "util/HexDecode.h"
+#include "util/MfaPin.h"
 #include "util/LowMemory.h"
 #include <DuoAuthLib.h>
 #include <TOTP-RC6236-generator.hpp>
 
-ImportExport::ImportExport(Preferences *preferences)
-    : _preferences(preferences)
+ImportExport::ImportExport(Preferences *preferences, const std::vector<uint8_t>* availablePins)
+    : _preferences(preferences), _availablePins(availablePins)
 {
     readSettings();
 }
 
 void ImportExport::readSettings()
 {
+    _duoEnabled = _bypassGPIO = false;
+    _bypassGPIOHigh = _bypassGPIOLow = -1;
     if (_preferences->getBool(preference_cred_duo_enabled, false) && !lowMemoryMode())
     {
         _duoEnabled = true;
@@ -29,14 +32,13 @@ void ImportExport::readSettings()
         {
             _duoEnabled = false;
         }
-        else if (_preferences->getBool(preference_cred_bypass_boot_btn_enabled, false) || _preferences->getInt(preference_cred_bypass_gpio_high, -1) > -1  || _preferences->getInt(preference_cred_bypass_gpio_low, -1) > -1)
+        else
         {
-            if (_preferences->getBool(preference_cred_bypass_boot_btn_enabled, false))
-            {
-                _bypassGPIO = true;
-            }
-            _bypassGPIOHigh = _preferences->getInt(preference_cred_bypass_gpio_high, -1);
-            _bypassGPIOLow = _preferences->getInt(preference_cred_bypass_gpio_low, -1);
+            _bypassGPIO = _preferences->getBool(preference_cred_bypass_boot_btn_enabled, false);
+            const int high = _preferences->getInt(preference_cred_bypass_gpio_high, -1);
+            const int low = _preferences->getInt(preference_cred_bypass_gpio_low, -1);
+            if(validMfaPin(high, _availablePins)) _bypassGPIOHigh = high;
+            if(validMfaPin(low, _availablePins)) _bypassGPIOLow = low;
         }
     }
 
@@ -635,12 +637,39 @@ void ImportExport::exportNukiHubJson(JsonDocument &json, bool redacted, bool pai
 JsonDocument ImportExport::importJson(JsonDocument &doc)
 {
     JsonDocument json;
-    unsigned char currentBleAddress[6];
-    unsigned char authorizationId[4] = {0x00};
-    unsigned char secretKeyK[32] = {0x00};
-    unsigned char currentBleAddressOpn[6];
-    unsigned char authorizationIdOpn[4] = {0x00};
-    unsigned char secretKeyKOpn[32] = {0x00};
+    if(!doc.is<JsonObject>())
+    {
+        json["error"] = "Configuration must be a JSON object.";
+        return json;
+    }
+    const char* lockFields[] = {"bleAddressLock", "secretKeyKLock", "authorizationIdLock"};
+    const char* openerFields[] = {"bleAddressOpener", "secretKeyKOpener", "authorizationIdOpener"};
+    PairingBytes lock{}, opener{};
+    const auto hasPairing = [&doc](const char* const* fields)
+    {
+        return !doc[fields[0]].isNull() || !doc[fields[1]].isNull() || !doc[fields[2]].isNull();
+    };
+    const auto parsePairing = [&doc](const char* const* fields, PairingBytes& bytes)
+    {
+        return decodePairing(doc[fields[0]].as<const char*>(), doc[fields[1]].as<const char*>(),
+                             doc[fields[2]].as<const char*>(), bytes);
+    };
+    const bool restoreLock = hasPairing(lockFields);
+    const bool restoreOpener = hasPairing(openerFields);
+    if((restoreLock && !parsePairing(lockFields, lock)) || (restoreOpener && !parsePairing(openerFields, opener)))
+    {
+        json["error"] = "Pairing data is incomplete or invalid.";
+        return json;
+    }
+    int pin;
+    for(const char* key : {preference_cred_bypass_gpio_high, preference_cred_bypass_gpio_low})
+    {
+        if(!doc[key].isNull() && !parseMfaPin(doc[key].as<String>().c_str(), _availablePins, pin))
+        {
+            json["error"] = "Configuration contains an unavailable MFA bypass GPIO.";
+            return json;
+        }
+    }
 
     DebugPreferences debugPreferences;
 
@@ -684,7 +713,16 @@ JsonDocument ImportExport::importJson(JsonDocument &doc)
             if (doc[key].as<String>().length() > 0)
             {
                 json[key] = "changed";
-                _preferences->putInt(key, doc[key].as<int>());
+                if(strcmp(key, preference_cred_bypass_gpio_high) == 0 ||
+                   strcmp(key, preference_cred_bypass_gpio_low) == 0)
+                {
+                    parseMfaPin(doc[key].as<String>().c_str(), _availablePins, pin);
+                    _preferences->putInt(key, pin);
+                }
+                else
+                {
+                    _preferences->putInt(key, doc[key].as<int>());
+                }
             }
             else
             {
@@ -755,45 +793,16 @@ JsonDocument ImportExport::importJson(JsonDocument &doc)
     Preferences nukiBlePref;
     nukiBlePref.begin("NukiHub", false);
 
-    if(!doc["bleAddressLock"].isNull())
+    const auto storePairing = [&nukiBlePref, &json](const char* const* fields, const PairingBytes& bytes)
     {
-        if (doc["bleAddressLock"].as<String>().length() == 12)
-        {
-            String value = doc["bleAddressLock"].as<String>();
-            for(int i=0; i<value.length(); i+=2)
-            {
-                currentBleAddress[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-            }
-            json["bleAddressLock"] = "changed";
-            nukiBlePref.putBytes("bleAddress", currentBleAddress, 6);
-        }
-    }
-    if(!doc["secretKeyKLock"].isNull())
-    {
-        if (doc["secretKeyKLock"].as<String>().length() == 64)
-        {
-            String value = doc["secretKeyKLock"].as<String>();
-            for(int i=0; i<value.length(); i+=2)
-            {
-                secretKeyK[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-            }
-            json["secretKeyKLock"] = "changed";
-            nukiBlePref.putBytes("secretKeyK", secretKeyK, 32);
-        }
-    }
-    if(!doc["authorizationIdLock"].isNull())
-    {
-        if (doc["authorizationIdLock"].as<String>().length() == 8)
-        {
-            String value = doc["authorizationIdLock"].as<String>();
-            for(int i=0; i<value.length(); i+=2)
-            {
-                authorizationId[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-            }
-            json["authorizationIdLock"] = "changed";
-            nukiBlePref.putBytes("authorizationId", authorizationId, 4);
-        }
-    }
+        json[fields[0]] = nukiBlePref.putBytes("bleAddress", bytes.address, sizeof(bytes.address)) ==
+                          sizeof(bytes.address) ? "changed" : "error";
+        json[fields[1]] = nukiBlePref.putBytes("secretKeyK", bytes.key, sizeof(bytes.key)) ==
+                          sizeof(bytes.key) ? "changed" : "error";
+        json[fields[2]] = nukiBlePref.putBytes("authorizationId", bytes.authorization, sizeof(bytes.authorization)) ==
+                          sizeof(bytes.authorization) ? "changed" : "error";
+    };
+    if(restoreLock) storePairing(lockFields, lock);
     if(!doc["isUltra"].isNull())
     {
         if (doc["isUltra"].as<String>().length() >0)
@@ -839,45 +848,7 @@ JsonDocument ImportExport::importJson(JsonDocument &doc)
     }
     nukiBlePref.end();
     nukiBlePref.begin("NukiHubopener", false);
-    if(!doc["bleAddressOpener"].isNull())
-    {
-        if (doc["bleAddressOpener"].as<String>().length() == 12)
-        {
-            String value = doc["bleAddressOpener"].as<String>();
-            for(int i=0; i<value.length(); i+=2)
-            {
-                currentBleAddressOpn[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-            }
-            json["bleAddressOpener"] = "changed";
-            nukiBlePref.putBytes("bleAddress", currentBleAddressOpn, 6);
-        }
-    }
-    if(!doc["secretKeyKOpener"].isNull())
-    {
-        if (doc["secretKeyKOpener"].as<String>().length() == 64)
-        {
-            String value = doc["secretKeyKOpener"].as<String>();
-            for(int i=0; i<value.length(); i+=2)
-            {
-                secretKeyKOpn[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-            }
-            json["secretKeyKOpener"] = "changed";
-            nukiBlePref.putBytes("secretKeyK", secretKeyKOpn, 32);
-        }
-    }
-    if(!doc["authorizationIdOpener"].isNull())
-    {
-        if (doc["authorizationIdOpener"].as<String>().length() == 8)
-        {
-            String value = doc["authorizationIdOpener"].as<String>();
-            for(int i=0; i<value.length(); i+=2)
-            {
-                authorizationIdOpn[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-            }
-            json["authorizationIdOpener"] = "changed";
-            nukiBlePref.putBytes("authorizationId", authorizationIdOpn, 4);
-        }
-    }
+    if(restoreOpener) storePairing(openerFields, opener);
 
     if(!doc["securityPinCodeOpener"].isNull())
     {

@@ -76,7 +76,6 @@ SerialReader* serialReader = nullptr;
 bool bleDone = false;
 bool lockEnabled = false;
 bool openerEnabled = false;
-bool wifiConnected = false;
 bool rebootLock = false;
 bool whiteListed = false;
 uint8_t lockRestartControllerCount = 0;
@@ -762,180 +761,9 @@ void startNuki(bool lock)
     }
 }
 
-void restartServices(bool reconnect)
+void restartServices()
 {
     restartEsp(RestartReason::RestartServices);
-/*
-    bleDone = false;
-    lockEnabled = preferences->getBool(preference_lock_enabled);
-    openerEnabled = preferences->getBool(preference_opener_enabled);
-    importExport->readSettings();
-    network->readSettings();
-    gpio->setPins();
-
-    if (reconnect)
-    {
-        network->reconnect(true);
-    }
-
-    if(webSSLStarted)
-    {
-        Log->println("Reset Psychic SSL server");
-        psychicSSLServer->reset();
-        Log->println("Reset Psychic SSL server done");
-        Log->println("Deleting Psychic SSL server");
-        delete psychicSSLServer;
-        psychicSSLServer = nullptr;
-        Log->println("Deleting Psychic SSL server done");
-    }
-
-    if(webStarted)
-    {
-        Log->println("Reset Psychic server");
-        psychicServer->reset();
-        Log->println("Reset Psychic server done");
-        Log->println("Deleting Psychic server");
-        delete psychicServer;
-        psychicServer = nullptr;
-        Log->println("Deleting Psychic server done");
-    }
-
-    if(webStarted || webSSLStarted)
-    {
-        Log->println("Deleting webCfgServer");
-        delete webCfgServer;
-        webCfgServer = nullptr;
-        Log->println("Deleting webCfgServer done");
-    }
-
-    if(lockStarted)
-    {
-        Log->println("Deleting nuki");
-        delete nuki;
-        nuki = nullptr;
-        if (reconnect)
-        {
-            lockStarted = false;
-            delete networkLock;
-            networkLock = nullptr;
-            delete nukiOfficial;
-            nukiOfficial = nullptr;
-        }
-        Log->println("Deleting nuki done");
-    }
-
-    if(openerStarted)
-    {
-        Log->println("Deleting nukiOpener");
-        delete nukiOpener;
-        nukiOpener = nullptr;
-        if (reconnect)
-        {
-            openerStarted = false;
-            delete networkOpener;
-            networkOpener = nullptr;
-        }
-        Log->println("Deleting nukiOpener done");
-    }
-
-    if (bleScannerStarted)
-    {
-        bleScannerStarted = false;
-        Log->println("Destroying scanner from main");
-        delete bleScanner;
-        Log->println("Scanner deleted");
-        bleScanner = nullptr;
-        Log->println("Scanner nulled from main");
-    }
-
-    if (BLEDevice::isInitialized())
-    {
-        Log->println("Deinit BLE device");
-        BLEDevice::deinit(false);
-        Log->println("Deinit BLE device done");
-
-        #if defined(CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE) || defined(CONFIG_ESP_WIFI_REMOTE_ENABLED)
-        if (hostedIsBLEActive())
-        {
-            hostedDeinitBLE();
-        }
-        #endif
-    }
-
-    if (esp_task_wdt_status(NULL) == ESP_OK)
-    {
-        esp_task_wdt_reset();
-    }
-    vTaskDelay(2000 / portTICK_PERIOD_MS);
-
-    if(lockEnabled || openerEnabled)
-    {
-        #if defined(CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE) || defined(CONFIG_ESP_WIFI_REMOTE_ENABLED)
-        hostedInitBLE();
-        #endif
-		Log->println("Restarting BLE Scanner");
-        bleScanner = new BleScanner::Scanner(10, blePresence == nullptr);
-        bleScanner->initialize("NukiHub", true, 40, 40);
-        if(blePresence != nullptr) bleScanner->subscribe(blePresence);
-        bleScanner->setScanDuration(0);
-        bleScannerStarted = true;
-        Log->println("Restarting BLE Scanner done");
-    }
-
-    if(lockEnabled)
-    {
-        Log->println("Restarting Nuki lock");
-
-        if (reconnect)
-        {
-            startNuki(true);
-        }
-
-        nuki = new NukiWrapper("NukiHub", deviceIdLock, bleScanner, networkLock, nukiOfficial, gpio, preferences, CharBuffer::get(), buffer_size);
-        nuki->initialize();
-        bleScanner->whitelist(nuki->getBleAddress());
-        Log->println("Restarting Nuki lock done");
-    }
-
-    if(openerEnabled)
-    {
-        Log->println("Restarting Nuki opener");
-
-        if (reconnect)
-        {
-            startNuki(false);
-        }
-
-        nukiOpener = new NukiOpenerWrapper("NukiHub", deviceIdOpener, bleScanner, networkOpener, gpio, preferences, CharBuffer::get(), buffer_size);
-        nukiOpener->initialize();
-        bleScanner->whitelist(nukiOpener->getBleAddress());
-        Log->println("Restarting Nuki opener done");
-    }
-
-
-    if (esp_task_wdt_status(NULL) == ESP_OK)
-    {
-        esp_task_wdt_reset();
-    }
-    vTaskDelay(2000 / portTICK_PERIOD_MS);
-    bleDone = true;
-
-    if(webStarted || webSSLStarted)
-    {
-        Log->println("Restarting web server");
-        startWebServer();
-        Log->println("Restarting web server done");
-    }
-    else if(!doOta && !disableNetwork && (forceEnableWebServer || preferences->getBool(preference_webserver_enabled, true) || preferences->getBool(preference_webserial_enabled, false)))
-    {
-        if(forceEnableWebServer || preferences->getBool(preference_webserver_enabled, true))
-        {
-            Log->println("Starting web server");
-            startWebServer();
-            Log->println("Starting web server done");
-        }
-    }
-*/
 }
 #endif
 
@@ -1102,17 +930,16 @@ void processNetworkTask(const bool& firstRun)
     initNetworkTask(connected, firstRun);
 
 #ifndef NUKI_HUB_UPDATER
-    wifiConnected = network->wifiConnected();
     int restartServ = network->getRestartServices();
 
     if (restartServ == 1)
     {
-        restartServices(false);
+        restartServices();
         return;
     }
     if (restartServ == 2)
     {
-        restartServices(true);
+        restartServices();
         return;
     }
 
@@ -1127,10 +954,19 @@ void processNetworkTask(const bool& firstRun)
         bridgeApi->update();
     }
     updateNukiNetwork(connected);
-    if(blePresence != nullptr)
-        blePresence->update(connected && !network->isApOpen());
 #endif
 }
+
+#ifndef NUKI_HUB_UPDATER
+static void bleProxyTask(void*)
+{
+    for(;;)
+    {
+        blePresence->update(network->isConnected() && !network->isApOpen());
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+#endif
 
 void networkTask(void *pvParameters)
 {
@@ -1252,7 +1088,7 @@ bool processLock()
         else
         {
             lockRestartControllerCount += 1;
-            restartServices(false);
+            restartServices();
             return false;
         }
     }
@@ -1289,7 +1125,7 @@ void processOpener()
         else
         {
             openerRestartControllerCount += 1;
-            restartServices(false);
+            restartServices();
         }
     }
     else
@@ -1305,14 +1141,16 @@ void processOpener()
 
 void processNukiTask()
 {
-    if(!disableNetwork && !wifiConnected || !bleDone) return;
+    if(!bleDone) return;
 
-    if(bleScannerStarted)
+    const bool nukiReady = disableNetwork || network->wifiConnected();
+    if(bleScannerStarted && (nukiReady || blePresence != nullptr))
     {
         bleScanner->update();
         espDelayAck(20);
     }
 
+    if(!nukiReady) return;
     checkPairing();
     if (!processLock()) return;
     processOpener();
@@ -1492,7 +1330,14 @@ void setupTasks(bool ota)
             xTaskCreatePinnedToCore(networkTask, "ntw", preferences->getInt(preference_task_size_network, NETWORK_TASK_SIZE), NULL, 3, &networkTaskHandle, (espCores > 1) ? 1 : 0);
         }
 #ifndef NUKI_HUB_UPDATER
-        if(!network->isApOpen() && (lockEnabled || openerEnabled))
+        if(blePresence != nullptr && xTaskCreate(bleProxyTask, "ble-proxy", 6144, nullptr, 1, nullptr) != pdPASS)
+        {
+            bleScanner->unsubscribe(blePresence);
+            delete blePresence;
+            blePresence = nullptr;
+            Log->println("Could not start ESPHome BLE proxy task");
+        }
+        if(!network->isApOpen() && (lockEnabled || openerEnabled || blePresence != nullptr))
         {
             xTaskCreatePinnedToCore(nukiTask, "nuki", preferences->getInt(preference_task_size_nuki, NUKI_TASK_SIZE), NULL, 2, &nukiTaskHandle, 0);
         }
@@ -1741,7 +1586,7 @@ void setup()
     gpio->getConfigurationText(gpioDesc, gpio->pinConfiguration(), "\n\r");
     Log->print(gpioDesc.c_str());
 
-    importExport = new ImportExport(preferences);
+    importExport = new ImportExport(preferences, &gpio->availablePins());
 
     network = new NukiNetwork(preferences, gpio, CharBuffer::get(), buffer_size, importExport);
     network->initialize();

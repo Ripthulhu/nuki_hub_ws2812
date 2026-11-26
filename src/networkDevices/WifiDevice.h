@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include <Preferences.h>
 #include "NetworkDevice.h"
 #include "IPConfiguration.h"
@@ -43,7 +45,7 @@ private:
     String pass;
 
     int _foundNetworks = 0;
-    bool _openAP = false;
+    std::atomic<bool> _openAP = false;
     bool _startAP = true;
     bool _connected = false;
     bool _wifiClientStarted = false;

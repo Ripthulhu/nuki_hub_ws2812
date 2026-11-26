@@ -100,6 +100,7 @@ source += function("src/Gpio.cpp", "void Gpio::pollInputs(")
 source += function("src/Gpio.cpp", "bool Gpio::validAccessoryPins(")
 source += function("src/WebCfgServer.cpp", "bool WebCfgServer::isParameterTrue(")
 source += '\n#include "util/HexDecode.h"\n'
+source += '\n#include "util/MfaPin.h"\n'
 source += function("src/WebCfgServerAdvanced.cpp", "bool WebCfgServer::processAdvancedArgs(")
 source += r'''
 int main() {
@@ -157,6 +158,22 @@ int main() {
     assert(permissions[103] == 0xaa);
     assert(!decodeHex("a", permissions, 1));
     assert(!decodeHex("ax", permissions, 1));
+
+    PairingBytes pairing{};
+    const std::string secret(64, 'f');
+    assert(decodePairing("a1b2c3d4e5f6", secret.c_str(), "abcd1234", pairing));
+    assert(pairing.address[0] == 0xa1 && pairing.key[31] == 0xff && pairing.authorization[3] == 0x34);
+    assert(!decodePairing("a1b2c3d4e5f6", nullptr, "abcd1234", pairing));
+    assert(!decodePairing("a1b2c3d4e5f6", secret.c_str(), "", pairing));
+
+    int pin = 0;
+    const std::vector<uint8_t> pins = {4, 5};
+    assert(parseMfaPin(" 5 ", &pins, pin) && pin == 5);
+    assert(parseMfaPin("", &pins, pin) && pin == -1);
+    assert(parseMfaPin("-1", &pins, pin) && pin == -1);
+    assert(!parseMfaPin("invalid", &pins, pin));
+    assert(!parseMfaPin("6", &pins, pin));
+    assert(!validMfaPin(4, nullptr));
 }
 '''
 with tempfile.TemporaryDirectory(prefix="nuki-gpio-check-") as folder:

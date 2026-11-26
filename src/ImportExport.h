@@ -8,7 +8,7 @@
 class ImportExport
 {
 public:
-    explicit ImportExport(Preferences* preferences);
+    explicit ImportExport(Preferences* preferences, const std::vector<uint8_t>* availablePins = nullptr);
     void exportHttpsJson(JsonDocument &json);
     void exportMqttsJson(JsonDocument &json);
     void exportNukiHubJson(JsonDocument &json, bool redacted = false, bool pairing = false, bool nuki = false, bool nukiOpener = false);
@@ -38,6 +38,7 @@ public:
 private:
     void saveSessions();
     Preferences* _preferences;
+    const std::vector<uint8_t>* _availablePins;
     struct tm timeinfo;
     bool _totpEnabled = false;
     bool _bypassEnabled = false;

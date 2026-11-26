@@ -68,9 +68,7 @@ jobs:
         run: python3 -m pip install platformio==6.1.19 esptool
 
       - name: Add CI build version
-        env:
-          Version: ${{ github.run_id }}.${{ github.run_number }}.${{ github.run_attempt }}
-        run: sed -i "s/unknownbuildnr/$Version/g" src/Config.h
+        run: sed -i "s/unknownbuildnr/${GITHUB_SHA:0:12}/g" src/Config.h
 
       - name: Build updater
         run: make updater_esp32-s3-oct
@@ -78,24 +76,8 @@ jobs:
       - name: Build firmware
         run: make esp32-s3-oct
 
-      - name: Check OTA image size
-        run: |
-          python3 - <<'PY'
-          import csv
-          from pathlib import Path
-
-          rows = csv.reader(line for line in Path("partitions.csv").read_text().splitlines()
-                            if line.strip() and not line.lstrip().startswith("#"))
-          slots = {row[2].strip(): int(row[4].strip(), 0) for row in rows if row[1].strip() == "app"}
-          for subtype, filename in (("ota_0", "nuki_hub_esp32s3oct.bin"),
-                                    ("ota_1", "nuki_hub_updater_esp32s3oct.bin")):
-              artifact = Path("release/esp32s3oct") / filename
-              size = artifact.stat().st_size
-              margin = slots[subtype] - size
-              print(f"{artifact}: {size} bytes; {subtype} margin: {margin} bytes")
-              if size <= 0 or margin < 0:
-                  raise SystemExit(f"Invalid OTA image size: {artifact}")
-          PY
+      - name: Check OTA size and record build provenance
+        run: python3 scripts/ota_manifest.py release/esp32s3oct "$GITHUB_SHA"
 
       - name: Upload esp32-s3-oct artifact
         uses: actions/upload-artifact@v4

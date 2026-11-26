@@ -52,9 +52,33 @@ bool WebCfgServer::processImport(PsychicRequest *request, PsychicResponse* resp,
             return configChanged;
         }
 
-        _importExport->importJson(doc);
-
-        configChanged = true;
+        const JsonDocument result = _importExport->importJson(doc);
+        if(const char* reason = result["error"].as<const char*>())
+        {
+            message = String(reason) + " No settings were changed.";
+            return false;
+        }
+        String errors;
+        for(JsonPairConst field : result.as<JsonObjectConst>())
+        {
+            const char* status = field.value().as<const char*>();
+            if(status != nullptr && strcmp(status, "error") == 0)
+            {
+                if(errors.length()) errors += ", ";
+                errors += htmlEscape(field.key().c_str());
+            }
+            else if(status != nullptr)
+            {
+                configChanged = true;
+            }
+        }
+        if(errors.length())
+        {
+            message = "Could not import: " + errors;
+            if(configChanged) message += ". Other settings were saved and require a reboot.";
+            _rebootRequired |= configChanged;
+            return configChanged;
+        }
     }
 
     if(configChanged)

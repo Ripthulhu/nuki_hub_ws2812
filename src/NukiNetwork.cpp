@@ -1253,13 +1253,15 @@ void NukiNetwork::onMqttDataReceived(const char* topic, byte* payload, const uns
                 {
                     if(_preferences->getBool(preference_config_from_mqtt, false))
                     {
-                        JsonDocument json;
-                        json = _importExport->importJson(doc);
+                        JsonDocument json = _importExport->importJson(doc);
                         serializeJson(json, _buffer, _bufferSize);
                         publishString(_maintenancePathPrefix, mqtt_topic_nuki_hub_config_json, _buffer, false);
                         publishString(_maintenancePathPrefix, mqtt_topic_nuki_hub_config_action, "--", true);
-                        espDelayAck(200);
-                        restartEsp(RestartReason::ConfigurationUpdated);
+                        if(json["error"].isNull())
+                        {
+                            espDelayAck(200);
+                            restartEsp(RestartReason::ConfigurationUpdated);
+                        }
                     }
                     else
                     {

@@ -1,4 +1,5 @@
 #include "WebCfgServer.h"
+#include "util/MfaPin.h"
 #include "WebCfgServerConstants.h"
 #include "PreferencesKeys.h"
 #include "Logger.h"
@@ -1942,6 +1943,11 @@ void WebCfgServer::applySettings(PsychicRequest *request, const Setting* setting
         case SettingType::Int:
         {
             int v = value.toInt();
+            if(setting.isMfaPin && !parseMfaPin(value.c_str(), &_gpio->availablePins(), v))
+            {
+                Log->println("Invalid GPIO for MFA bypass; setting not changed.");
+                break;
+            }
             if((setting.minValue != 0 || setting.maxValue != 0) && (v < setting.minValue || v > setting.maxValue))
             {
                 break;

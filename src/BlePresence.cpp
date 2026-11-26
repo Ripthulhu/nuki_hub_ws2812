@@ -75,6 +75,11 @@ void BlePresence::update(bool online)
     if(!_proxy.readyToPublish()) return;
 
     Advertisement batch[EspHomeProxy::Capacity];
+    _proxy.publish(batch, takeAdvertisements(batch, now));
+}
+
+size_t BlePresence::takeAdvertisements(Advertisement (&batch)[EspHomeProxy::Capacity], int64_t now)
+{
     size_t used = 0;
     portENTER_CRITICAL(&_mux);
     for(size_t i = 0; i < _count; ++i)
@@ -85,5 +90,5 @@ void BlePresence::update(bool online)
     _count = _nextSlot = 0;
     portEXIT_CRITICAL(&_mux);
 
-    _proxy.publish(batch, used);
+    return used;
 }

@@ -7,6 +7,7 @@
 #include "Logger.h"
 #include "PreferencesKeys.h"
 #include "RestartReason.h"
+#include "util/MfaPin.h"
 #include "networkDevices/LAN8720Definitions.h"
 #include "networkDevices/DM9051Definitions.h"
 #include "networkDevices/W5500Definitions.h"
@@ -248,13 +249,11 @@ void Gpio::setPins()
     {
         pinMode(BOOT_BUTTON_GPIO, INPUT);
     }
-    if (_inst->_preferences->getInt(preference_cred_bypass_gpio_high, -1) > -1)
+    for(const char* key : {preference_cred_bypass_gpio_high, preference_cred_bypass_gpio_low})
     {
-        pinMode(_inst->_preferences->getInt(preference_cred_bypass_gpio_high, -1), INPUT);
-    }
-    if (_inst->_preferences->getInt(preference_cred_bypass_gpio_low, -1) > -1)
-    {
-        pinMode(_inst->_preferences->getInt(preference_cred_bypass_gpio_low, -1), INPUT);
+        const int pin = _inst->_preferences->getInt(key, -1);
+        if(pin >= 0 && validMfaPin(pin, &_inst->availablePins()))
+            pinMode(pin, INPUT);
     }
 
     for(const auto& entry : _inst->_pinConfiguration)

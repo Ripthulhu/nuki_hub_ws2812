@@ -82,7 +82,11 @@ not display it or include it in settings backups.
 In Home Assistant, add **ESPHome** using the hub's IPv4 address and port **6053**.
 Enter the same key when prompted. Assign the ESPHome device to an area and use
 the scanner in Bermuda like any other ESPHome proxy. No custom receiver, MQTT
-topic, or Home Assistant restart is needed. If migrating an older active Nuki Hub
+topic, or Home Assistant restart is needed. If a separate Bluetooth scanner
+device appears, assign it to the same area. If Bermuda sees fresh readings
+but still gives them no area, reload only **Bermuda** in Devices & Services once
+and repeat the walk test. This clears cached room data from before the assignment.
+If migrating an older active Nuki Hub
 BLE Receiver entry, remove it before adding the same hub through ESPHome.
 The old MQTT forwarding checkbox does not carry over. Keep port 6053 on your LAN.
 
@@ -116,6 +120,13 @@ SCons version.
 The partition layout remains app0=0x260000 bytes, updater app1=0x140000 bytes.
 CI reads both budgets from partitions.csv and checks both binaries. Having 16 MB
 flash does not enlarge the existing OTA slots automatically.
+Keep `ota-manifest.json` with the pair. It records the full Git commit and
+each image's SHA-256 and slot margin. CI also puts the short commit ID in the
+firmware's Build field.
+
+The original 10.00 ESPHome proxy installed in Hallway and Storage was built
+from the source now recorded at `73db5288`. Its application SHA-256 is
+`cce8806250db2013702e9a4293252d64127c1e985375a2158839b07e6d722678`.
 
 Generated output and local tool environments stay uncommitted. Built-in stock web
 and MQTT updates are disabled because they would replace the fork. Use this

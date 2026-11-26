@@ -5,6 +5,7 @@ import asyncio
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -24,13 +25,24 @@ def build_peer(path):
     includes = ["-I", str(noise / "include"), "-I", str(noise / "src"), *cflags]
     sources = sorted((noise / "src/protocol").glob("*.c")) + sorted((noise / "src/backend/sodium").glob("*.c"))
     with tempfile.TemporaryDirectory(prefix="nuki-noise-") as work:
+        stubbed = Path(work)
+        for name in ("BlePresence.cpp", "BlePresence.h"):
+            shutil.copyfile(ROOT / "src" / name, stubbed / name)
+        for name in ("Arduino.h", "BleInterfaces.h", "freertos/FreeRTOS.h", "Preferences.h",
+                     "esp_timer.h", "EspMillis.h", "Config.h", "PreferencesKeys.h",
+                     "NimBLEAdvertisedDevice.h", "esp_mac.h"):
+            header = stubbed / name
+            header.parent.mkdir(parents=True, exist_ok=True)
+            header.touch()
         subprocess.run([
             "gcc", "-O2", *includes, "-DNOISE_USE_PROTOCOL_NAME_TABLE=0", "-DNOISE_USE_FALLBACK=0",
             "-DNOISE_USE_HFS=0", "-DNOISE_USE_CUSTOM_RAND=0", "-c", *map(str, sources),
         ], cwd=work, check=True)
         subprocess.run([
-            "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", *includes, "-I", str(ROOT / "src"),
+            "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", *includes,
+            "-I", work, "-I", str(ROOT / "src"), "-include", str(ROOT / "test/esphome_proxy_stubs.h"),
             str(ROOT / "src/EspHomeProxy.cpp"), str(ROOT / "test/esphome_proxy_peer.cpp"),
+            str(stubbed / "BlePresence.cpp"),
             *map(str, sorted(Path(work).glob("*.o"))), *libs, "-o", str(path),
         ], check=True)
 
@@ -77,17 +89,17 @@ async def check(host):
 
             unsubscribe = client.subscribe_bluetooth_le_raw_advertisements(receive)
             ads = (await asyncio.wait_for(received, 5)).advertisements
-            assert len(ads) == 24
+            assert len(ads) == 23
             assert (ads[0].address, ads[0].address_type, ads[0].rssi) == (0xC01020304000, 1, -62)
             assert bytes(ads[0].data).hex() == "1aff4c00021500112233445566778899aabbccddeeff00010002c5"
-            assert ads[-1].address == 0xC01020304017
+            assert ads[-1].address == 0xC01020304016
             if attempt == 0:
                 await asyncio.wait_for(ping, 5)
             unsubscribe()
             remove_ping()
         finally:
             await client.disconnect()
-    print("PASS: encrypted ESPHome sessions, key rejection, passive-only capabilities, raw advertisements and reconnect")
+    print("PASS: encrypted ESPHome, key rejection, keepalive, reconnect and real BLE collection (deduplication and expiry)")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """Source-level compatibility checks. Not a firmware or hardware test."""
 import csv
+import hashlib
 import re
 import runpy
 import tempfile
@@ -59,6 +60,14 @@ network = (root / "src/NukiNetwork.cpp").read_text(encoding="utf-8")
 assert "#define NUKI_HUB_STOCK_OTA_ENABLED false" in config
 assert ota.index("if(!NUKI_HUB_STOCK_OTA_ENABLED)") < ota.index("_preferences->putString")
 assert "NUKI_HUB_STOCK_OTA_ENABLED && comparePrefixedPath(topic, mqtt_topic_update)" in network
+main = (root / "src/main.cpp").read_text(encoding="utf-8")
+net_task = main.split("void processNetworkTask(", 1)[1].split("static void bleProxyTask(", 1)[0]
+proxy_task = main.split("static void bleProxyTask(", 1)[1].split("void networkTask(", 1)[0]
+assert "blePresence->update(" not in net_task
+assert "blePresence->update(" in proxy_task and "mqtt" not in proxy_task.lower()
+assert 'xTaskCreate(bleProxyTask, "ble-proxy"' in main
+restore = (root / "src/ImportExport.cpp").read_text(encoding="utf-8").split("ImportExport::importJson(", 1)[1]
+assert restore.index("!parsePairing(lockFields, lock)") < restore.index("_preferences->put")
 
 for path in (root / "src").rglob("*"):
     if path.suffix in (".cpp", ".h", ".yml"):
@@ -90,4 +99,12 @@ with tempfile.TemporaryDirectory(prefix="nuki-package-check-") as folder:
         assert (release / ("esp32s3oct/nuki_hub_esp32s3oct" + suffix)).read_bytes() == contents
     assert (release / "esp32s3oct/nuki_hub_updater_esp32s3oct.bin").read_bytes() == b"updater-image"
     assert not (release / "esp32s3oct/nuki_hub_updater_esp32s3oct.elf").exists()
+    manifest = runpy.run_path(str(root / "scripts/ota_manifest.py"))["write_manifest"]
+    pair = release / "esp32s3oct"
+    revision = "a" * 40
+    result = manifest(pair, revision, root / "partitions.csv")
+    assert result["git_revision"] == revision
+    assert result["images"]["nuki_hub_esp32s3oct.bin"]["sha256"] == hashlib.sha256(b"main-image").hexdigest()
+    assert result["images"]["nuki_hub_updater_esp32s3oct.bin"]["sha256"] == hashlib.sha256(b"updater-image").hexdigest()
+    assert (pair / "ota-manifest.json").is_file()
 print("PASS: application and updater artifact packaging")
