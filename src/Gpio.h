@@ -86,7 +86,8 @@ public:
 
     const std::vector<uint8_t>& availablePins() const;
     const std::vector<PinEntry>& pinConfiguration() const;
-    const std::vector<int> getDisabledPins() const;
+    const std::vector<int> getDisabledPins(bool includeDisplays = true) const;
+    bool validAccessoryPins(const std::vector<PinEntry>& roles, int ledPin, const std::vector<int>& displayPins) const;
     const PinRole getPinRole(const int& pin) const;
     const std::vector<uint8_t> getPinsWithRole(PinRole role) const;
 

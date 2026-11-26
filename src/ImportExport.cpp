@@ -4,6 +4,7 @@
 #include "SPIFFS.h"
 #include "Logger.h"
 #include "PreferencesKeys.h"
+#include "util/HexDecode.h"
 #include "util/LowMemory.h"
 #include <DuoAuthLib.h>
 #include <TOTP-RC6236-generator.hpp>
@@ -739,17 +740,14 @@ JsonDocument ImportExport::importJson(JsonDocument &doc)
             String value = doc[key].as<String>();
             // exportNukiHubJson writes at most 127 bytes per key (254 hex characters)
             unsigned char tmpchar[127];
-            if(value.length() > sizeof(tmpchar) * 2)
+            size_t length = value.length() / 2;
+            if(length > sizeof(tmpchar) || value.length() % 2 || !decodeHex(value.c_str(), tmpchar, length))
             {
                 json[key] = "error";
                 continue;
             }
-            for(int i=0; i<value.length(); i+=2)
-            {
-                tmpchar[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-            }
             json[key] = "changed";
-            _preferences->putBytes(key, (byte*)(&tmpchar), (value.length() / 2));
+            _preferences->putBytes(key, tmpchar, length);
             memset(tmpchar, 0, sizeof(tmpchar));
         }
     }

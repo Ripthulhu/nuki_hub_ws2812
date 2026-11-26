@@ -43,7 +43,7 @@ assert effects["LegacyRainbowFast"] == 24, "Keep the retired effect's saved ID r
 assert effects["BreathSolidWhite"] == 42
 
 web = (root / "src/WebCfgServerGpio.cpp").read_text(encoding="utf-8")
-handler = web.split("void WebCfgServer::processGpioArgs(", 1)[1].split("WebCfgServer::getGpioOptions(", 1)[0]
+handler = web.split("bool WebCfgServer::processGpioArgs(", 1)[1].split("WebCfgServer::getGpioOptions(", 1)[0]
 for key in ("RETGPIO", "SSDENA", "SSD2ENA"):
     assert f'isParameterTrue(request, "{key}")' in handler, f"Checkbox duplicates not handled: {key}"
 for key in ("WSBRIGHT", "WSBR", "WSFX", "WSTEST", "SSDTEST", "SSDSDA", "SSDSCL", "SSDADDR",
@@ -51,6 +51,14 @@ for key in ("WSBRIGHT", "WSBR", "WSFX", "WSTEST", "SSDTEST", "SSDSDA", "SSDSCL",
     assert f'"{key}"' in handler, f"Missing fork setting: {key}"
 assert "_gpio->availablePins()" in handler
 assert "std::find(roles.begin(), roles.end(), role)" in handler
+assert handler.index("validAccessoryPins(") < handler.index("_preferences->put")
+
+config = (root / "src/Config.h").read_text(encoding="utf-8")
+ota = (root / "src/WebCfgServerOta.cpp").read_text(encoding="utf-8").split("WebCfgServer::processUpdate(", 1)[1]
+network = (root / "src/NukiNetwork.cpp").read_text(encoding="utf-8")
+assert "#define NUKI_HUB_STOCK_OTA_ENABLED false" in config
+assert ota.index("if(!NUKI_HUB_STOCK_OTA_ENABLED)") < ota.index("_preferences->putString")
+assert "NUKI_HUB_STOCK_OTA_ENABLED && comparePrefixedPath(topic, mqtt_topic_update)" in network
 
 for path in (root / "src").rglob("*"):
     if path.suffix in (".cpp", ".h", ".yml"):

@@ -814,7 +814,7 @@ void HomeAssistantDiscovery::publishHASSNukiHubConfig()
                      "",
     { { (char*)"en", (char*)"true" }});
 
-    if(_preferences->getBool(preference_check_updates, false))
+    if(NUKI_HUB_STOCK_OTA_ENABLED && _preferences->getBool(preference_check_updates, false))
     {
         // Nuki Hub latest
         publishHassTopic("sensor",

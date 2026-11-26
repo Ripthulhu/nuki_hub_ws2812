@@ -6,8 +6,7 @@ Target: ESP32-S3 N16R8 with octal PSRAM, one configurable WS2812 and two SSD1306
 ## Source and Upstream Strategy
 
 Feature source is committed directly on `ws2812-status-led`. GitHub Actions
-builds it directly. **Do not apply `patches/ws2812-status-led/*.patch`**:
-001-022 are historical records for the 9.15 base, already present in the sources.
+builds it directly. The old 9.15 patch archive is preserved in Git history.
 
 The fork includes upstream release 10.00 at
 `574eb27d1e1a0c2eae5b46ea865d5193a2b111bf`, including 95 upstream commits
@@ -29,6 +28,7 @@ git submodule update --init --recursive
 python3 test/check_fork.py
 python3 test/check_gpio_runtime.py
 python3 test/check_oled.py
+python3 test/check_esphome_proxy.py
 ```
 
 Resolve conflicts without removing preference keys, GPIO roles, display callbacks
@@ -42,6 +42,11 @@ GPIO IDs 0-27 retain their meanings: Ws2812Data stays 26 and Ssd1306I2c stays 27
 The door-sensor roles use 28-31 in this fork. Stock upstream
 configuration exports use different IDs for those new roles; do not blindly
 import their GPIO assignments. The retired fast-rainbow effect keeps its ID reserved.
+
+Each enabled OLED needs its own SDA and SCL pins, separate from the NeoPixel,
+other configured GPIO roles, and reserved board pins. If the hub boots with a
+conflicting assignment from an older configuration, it leaves the accessories
+off until you correct the GPIO settings and reboot.
 
 ## Dual OLED Renderer
 
@@ -67,29 +72,32 @@ inside an ESP-IDF critical section; display and LED updates have separate tasks.
 Native synchronization reference:
 https://docs.espressif.com/projects/esp-idf/en/v5.1.3/esp32/api-reference/system/freertos_idf.html#critical-sections
 
-## Bermuda BLE receiver
+## ESPHome BLE Proxy
 
-The hub can share its existing passive scan with Home Assistant over MQTT.
-Enable **BLE advertisement forwarding over MQTT** under **Advanced Configuration**
-and reboot. The hub needs its MQTT connection and at least one enabled Nuki
-device. Copy the **BLE scanner address** from that page.
+Generate a unique key with `openssl rand -base64 32`. In Nuki Hub's **Advanced
+Configuration**, enter it in **ESPHome encryption key**, enable **ESPHome BLE
+proxy**, and save and reboot. Keep the key in a password manager: the hub does
+not display it or include it in settings backups.
 
-Install the repository's `custom_components/nuki_hub_ble` in Home Assistant's
-`config/custom_components` directory and restart Home Assistant. Add **Nuki Hub
-BLE Receiver**, enter the scanner address and choose a name such as **Front Door
-BLE**. Assign the matching scanner in Home Assistant's **Bluetooth** integration
-to the front-door area. Assign the separate ESPHome proxy to **Living Room**,
-then select your beacon in Bermuda and observe its area while moving between them.
-Use an iBeacon or configure Home Assistant's Private BLE Device integration for
-supported phones that rotate their address.
+In Home Assistant, add **ESPHome** using the hub's IPv4 address and port **6053**.
+Enter the same key when prompted. Assign the ESPHome device to an area and use
+the scanner in Bermuda like any other ESPHome proxy. No custom receiver, MQTT
+topic, or Home Assistant restart is needed. If migrating an older active Nuki Hub
+BLE Receiver entry, remove it before adding the same hub through ESPHome.
+The old MQTT forwarding checkbox does not carry over. Keep port 6053 on your LAN.
 
-The receiver sends nearby legacy advertisements to your existing broker on
-`nukihub/ble/<SCANNER-ADDRESS>/v1` at QoS 0 without retention. Allow the hub to
-publish and Home Assistant to subscribe to that topic if your broker uses ACLs.
-The receiver reports up to 24 distinct addresses per half-second, keeps
-the latest sample per address, and skips busy MQTT queues. Tracking can miss
-packets while Nuki establishes connections or in crowded RF environments.
-Use this for presence and area automations that tolerate occasional stale data.
+The proxy is off by default and never opens an unencrypted listener. It uses
+the same passive scan as Nuki Hub, forwards only advertisements, and exposes no
+Bluetooth connections or lock controls through ESPHome. It sends up to 24
+distinct legacy advertisements per 250 ms and discards stale readings. ESPHome
+setup is manual by IP, and one Home Assistant connection is supported per hub.
+Tracking can miss packets while Nuki establishes connections or in busy RF
+environments.
+
+The proxy host test needs the ESPHome API client (`aioesphomeapi==46.2.0`),
+g++, and the system libsodium headers. The Docker-only
+`test/esphome_proxy_home_assistant.py` also checks Bermuda end to end using a
+disposable HA instance and an already running test peer.
 
 ## Build and OTA
 
@@ -109,8 +117,9 @@ The partition layout remains app0=0x260000 bytes, updater app1=0x140000 bytes.
 CI reads both budgets from partitions.csv and checks both binaries. Having 16 MB
 flash does not enlarge the existing OTA slots automatically.
 
-Generated output and local tool environments stay uncommitted. Use this fork's
-artifacts: stock upstream OTA download links do not include the custom features.
+Generated output and local tool environments stay uncommitted. Built-in stock web
+and MQTT updates are disabled because they would replace the fork. Use this
+fork's binaries with the manual OTA page.
 For a manual upgrade from 9.18, upload the fork's 10.00 updater first. When its
 update page appears, upload the fork's 10.00 main image.
 

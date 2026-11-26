@@ -109,7 +109,7 @@ esp_err_t WebCfgServer::buildInfoHtml(PsychicRequest *request, PsychicResponse* 
 #endif
     response.print("\nBuild date: ");
     response.print(NUKI_HUB_DATE);
-    response.print("\nFork features: WS2812, dual OLED and Bermuda BLE receiver");
+    response.print("\nFork features: WS2812, dual OLED and ESPHome BLE proxy");
     response.print("\nUpdater version: ");
     response.print(_preferences->getString(preference_updater_version, ""));
     response.print("\nUpdater build: ");
@@ -210,11 +210,11 @@ esp_err_t WebCfgServer::buildInfoHtml(PsychicRequest *request, PsychicResponse* 
     response.print("\nNuki task stack size: ");
     response.print(_preferences->getInt(preference_task_size_nuki, NUKI_TASK_SIZE));
     response.print("\nCheck for updates: ");
-    response.print(_preferences->getBool(preference_check_updates, false) ? "Yes" : "No");
+    response.print(NUKI_HUB_STOCK_OTA_ENABLED && _preferences->getBool(preference_check_updates, false) ? "Yes" : "No");
     response.print("\nLatest version: ");
-    response.print(_preferences->getString(preference_latest_version, ""));
+    if(NUKI_HUB_STOCK_OTA_ENABLED) response.print(_preferences->getString(preference_latest_version, ""));
     response.print("\nAllow update from MQTT: ");
-    response.print(_preferences->getBool(preference_update_from_mqtt, false) ? "Yes" : "No");
+    response.print(NUKI_HUB_STOCK_OTA_ENABLED && _preferences->getBool(preference_update_from_mqtt, false) ? "Yes" : "No");
     response.print("\nUpdate Nuki Hub and Nuki devices time using NTP: ");
     response.print(_preferences->getBool(preference_update_time, false) ? "Yes" : "No");
     response.print("\nNTP Server: ");
@@ -1126,7 +1126,7 @@ esp_err_t WebCfgServer::buildStatusHtml(PsychicRequest *request, PsychicResponse
         openerDone = true;
     }
 
-    if(_preferences->getBool(preference_check_updates))
+    if(NUKI_HUB_STOCK_OTA_ENABLED && _preferences->getBool(preference_check_updates))
     {
         json["latestFirmware"] = _preferences->getString(preference_latest_version);
     }

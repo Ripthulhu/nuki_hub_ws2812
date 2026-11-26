@@ -115,6 +115,8 @@ esp_err_t WebCfgServer::buildOtaHtml(PsychicRequest *request, PsychicResponse* r
 
     response.print("<div id=\"msgdiv\" class=\"banner warn\" hidden><span id=\"uploadstatus\">Initiating Over-the-air update. This will take about two minutes, please be patient. You will be forwarded automatically when the update is complete.</span><progress id=\"uploadprogress\" max=\"100\" value=\"0\"></progress></div>");
 #ifndef NUKI_HUB_UPDATER
+    if(NUKI_HUB_STOCK_OTA_ENABLED)
+    {
     bool manifestSuccess = false;
     JsonDocument doc;
 
@@ -277,12 +279,13 @@ esp_err_t WebCfgServer::buildOtaHtml(PsychicRequest *request, PsychicResponse* r
 
         _network->publishLatestVersion(latestVersion);
     }
-#endif
     response.print("</div>");
+    }
+#endif
 
     if(_partitionType == 1)
     {
-        response.print("<h3 id=\"manualtitle\"><a href=\"#manualupdate\" data-toggle=\"#manualupdate\">Manually update Nuki Hub</a></h3><div id=\"manualupdate\" hidden>");
+        response.print("<h3 id=\"manualtitle\">Manually update Nuki Hub</h3><div id=\"manualupdate\">");
         response.print("<div id=\"rebootform\"><h4>Reboot to Nuki Hub Updater</h4>");
         response.print("<p>Click on the button to reboot to the Nuki Hub updater, where you can select the latest Nuki Hub binary to update</p>");
         response.print("<form action=\"/get\" method=\"get\">");
@@ -307,6 +310,8 @@ esp_err_t WebCfgServer::buildOtaHtml(PsychicRequest *request, PsychicResponse* r
     response.print("<div class=\"actions\"><input id=\"submitbtn\" type=\"submit\" value=\"Upload File\"></div></form></div>");
     response.print("<div id=\"gitdiv\">");
     response.print("<h4>GitHub</h4>");
+    if(NUKI_HUB_STOCK_OTA_ENABLED)
+    {
     response.print("<div class=\"actions stack\"><a class=\"btn\" target=\"_blank\" href=\"");
     response.print(GITHUB_LATEST_RELEASE_URL);
     response.print("\">Open latest release on GitHub</a>");
@@ -315,7 +320,13 @@ esp_err_t WebCfgServer::buildOtaHtml(PsychicRequest *request, PsychicResponse* r
     response.print("\">Download latest binary from GitHub</a>");
     response.print("<a class=\"btn\" href=\"");
     response.print(OtaImages::url("release", OtaImages::current(), true));
-    response.print("\">Download latest updater binary from GitHub</a></div></div></div>");
+    response.print("\">Download latest updater binary from GitHub</a></div>");
+    }
+    else
+    {
+        response.print("<a class=\"btn\" href=\"https://github.com/Ripthulhu/nuki_hub_ws2812/actions/workflows/ws2812-s3-oct.yml\">Fork firmware builds</a>");
+    }
+    response.print("</div>");
     buildHtmlFooter(&response);
     return response.endSend();
 }
@@ -468,6 +479,9 @@ esp_err_t WebCfgServer::handleOtaUpload(PsychicRequest *request, const String& f
 #ifndef NUKI_HUB_UPDATER
 esp_err_t WebCfgServer::processUpdate(PsychicRequest *request, PsychicResponse* resp)
 {
+    if(!NUKI_HUB_STOCK_OTA_ENABLED)
+        return buildConfirmHtml(request, resp, "Use the fork's manual OTA upload.", 3, true, "/get?page=ota");
+
     esp_err_t res;
     String value = "";
     if(request->hasParam("CONFIRMTOKEN"))

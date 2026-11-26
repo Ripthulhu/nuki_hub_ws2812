@@ -1127,8 +1127,8 @@ void processNetworkTask(const bool& firstRun)
         bridgeApi->update();
     }
     updateNukiNetwork(connected);
-    if(blePresence != nullptr && network->mqttConnectionState() == 2)
-        blePresence->publish(*network->device());
+    if(blePresence != nullptr)
+        blePresence->update(connected && !network->isApOpen());
 #endif
 }
 
@@ -1760,10 +1760,10 @@ void setup()
 #endif
     }
 
-    if(lockEnabled || openerEnabled)
+    if(!network->isApOpen() && !disableNetwork && !doOta)
+        blePresence = BlePresence::create(preferences);
+    if(lockEnabled || openerEnabled || blePresence != nullptr)
     {
-        if(preferences->getBool(preference_ble_presence, false))
-            blePresence = new(std::nothrow) BlePresence();
         bleScanner = new BleScanner::Scanner(10, blePresence == nullptr);
         // Scan interval and window according to Nuki recommendations:
         // https://developer.nuki.io/t/bluetooth-specification-questions/1109/27

@@ -9,6 +9,7 @@
 
 #define GITHUB_LATEST_RELEASE_URL (char*)"https://github.com/technyon/nuki_hub/releases/latest"
 #define GITHUB_OTA_MANIFEST_URL (char*)"https://raw.githubusercontent.com/technyon/nuki_hub/binary/ota/manifest.json"
+#define NUKI_HUB_STOCK_OTA_ENABLED false
 
 #if defined(NUKI_TARGET_P4_C5)
 #if defined(CONFIG_ESP32P4_SELECTS_REV_LESS_V3)

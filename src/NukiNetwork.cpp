@@ -313,7 +313,7 @@ void NukiNetwork::readSettings()
     _webEnabled = _preferences->getBool(preference_webserver_enabled, true);
     _disableNetworkIfNotConnected = _preferences->getBool(preference_disable_network_not_connected, false);
     _restartOnDisconnect = _preferences->getBool(preference_restart_on_disconnect, false);
-    _checkUpdates = _preferences->getBool(preference_check_updates, false);
+    _checkUpdates = NUKI_HUB_STOCK_OTA_ENABLED && _preferences->getBool(preference_check_updates, false);
     _rssiPublishInterval = _preferences->getInt(preference_rssi_publish_interval, 0) * 1000;
     _retainGpio = _preferences->getBool(preference_retain_gpio, false);
     _haEnabled = _preferences->getBool(preference_mqtt_hass_enabled, false);
@@ -849,7 +849,7 @@ bool NukiNetwork::reconnect(bool force)
                 initTopic(_maintenancePathPrefix, mqtt_topic_log, "");
                 initTopic(_maintenancePathPrefix, mqtt_topic_wifi_rssi, "");
 
-                if(_preferences->getBool(preference_update_from_mqtt, false))
+                if(NUKI_HUB_STOCK_OTA_ENABLED && _preferences->getBool(preference_update_from_mqtt, false))
                 {
                     initTopic(_maintenancePathPrefix, mqtt_topic_update, "0");
                     subscribe(_maintenancePathPrefix, mqtt_topic_update);
@@ -1024,7 +1024,7 @@ void NukiNetwork::onMqttDataReceived(const char* topic, byte* payload, const uns
         espDelayAck(200);
         restartEsp(RestartReason::RequestedViaMqtt);
     }
-    else if(comparePrefixedPath(topic, mqtt_topic_update) && strcmp(data, "1") == 0 && _preferences->getBool(preference_update_from_mqtt, false) && !mqttRecentlyConnected() && _hasInternet)
+    else if(NUKI_HUB_STOCK_OTA_ENABLED && comparePrefixedPath(topic, mqtt_topic_update) && strcmp(data, "1") == 0 && _preferences->getBool(preference_update_from_mqtt, false) && !mqttRecentlyConnected() && _hasInternet)
     {
         Log->println("Update requested via MQTT.");
 

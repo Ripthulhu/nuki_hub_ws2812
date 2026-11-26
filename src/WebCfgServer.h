@@ -80,8 +80,9 @@ private:
     void processNetworkArgs(PsychicRequest *request, ProcessArgsState& state, String& message);
     void processCredentialsArgs(PsychicRequest *request, ProcessArgsState& state, String& message);
     void processNukiArgs(PsychicRequest *request, ProcessArgsState& state, String& message);
-    void processAdvancedArgs(PsychicRequest *request, ProcessArgsState& state, String& message);
-    void processGpioArgs(PsychicRequest *request, PsychicResponse* resp);
+    bool processAdvancedArgs(PsychicRequest *request, ProcessArgsState& state, String& message);
+    bool processEspHomeProxyArgs(PsychicRequest* request, ProcessArgsState& state, String& message);
+    bool processGpioArgs(PsychicRequest *request);
     esp_err_t buildHtml(PsychicRequest *request, PsychicResponse* resp);
     esp_err_t buildAccLvlHtml(PsychicRequest *request, PsychicResponse* resp);
     esp_err_t buildCredHtml(PsychicRequest *request, PsychicResponse* resp);

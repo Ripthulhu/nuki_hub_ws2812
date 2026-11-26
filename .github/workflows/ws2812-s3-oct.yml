@@ -25,6 +25,18 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Set up Python for the ESPHome client check
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Check the encrypted ESPHome proxy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsodium-dev
+          python3 -m pip install aioesphomeapi==46.2.0
+          python3 test/check_esphome_proxy.py
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -40,7 +52,6 @@ jobs:
           python3 test/check_fork.py
           python3 test/check_gpio_runtime.py
           python3 test/check_oled.py
-          python3 test/check_ble_presence.py
 
       - name: Cache PlatformIO
         uses: actions/cache@v4

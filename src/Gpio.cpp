@@ -60,8 +60,6 @@ Gpio::Gpio(Preferences* preferences)
     : _preferences(preferences)
 {
     _inst = this;
-    _ws2812 = new Ws2812StatusLed(preferences);
-    _statusDisplay = new Ssd1306StatusDisplay(preferences);
     _inst->init();
 }
 
@@ -177,17 +175,29 @@ void Gpio::pollInputs()
 void Gpio::init()
 {
     _inst->_triggerState.assign(GPIO_NUM_MAX, 0);
-    if(_inst->_ws2812 != nullptr)
-    {
-        _inst->_ws2812->begin();
-    }
-    if(_inst->_statusDisplay != nullptr)
-    {
-        _inst->_statusDisplay->begin();
-    }
-    _inst->startWs2812Task();
-
     _inst->setPins();
+    auto* preferences = _inst->_preferences;
+    std::vector<int> displayPins;
+    if(preferences->getBool(preference_ssd1306_enabled, false))
+    {
+        displayPins.push_back(preferences->getInt(preference_ssd1306_sda, -1));
+        displayPins.push_back(preferences->getInt(preference_ssd1306_scl, -1));
+    }
+    if(preferences->getBool(preference_ssd1306_second_enabled, false))
+    {
+        displayPins.push_back(preferences->getInt(preference_ssd1306_second_sda, -1));
+        displayPins.push_back(preferences->getInt(preference_ssd1306_second_scl, -1));
+    }
+    if(!_inst->validAccessoryPins(_inst->_pinConfiguration, preferences->getInt(preference_ws2812_gpio, -1), displayPins))
+    {
+        Log->println("Invalid saved OLED or LED GPIO assignment. Correct it on the GPIO page and reboot.");
+        return;
+    }
+    _inst->_ws2812 = new Ws2812StatusLed(preferences);
+    _inst->_statusDisplay = new Ssd1306StatusDisplay(preferences);
+    _inst->_ws2812->begin();
+    _inst->_statusDisplay->begin();
+    _inst->startWs2812Task();
 }
 
 void Gpio::startWs2812Task()
@@ -388,7 +398,7 @@ void Gpio::loadPinConfiguration()
     }
 }
 
-const std::vector<int> Gpio::getDisabledPins() const
+const std::vector<int> Gpio::getDisabledPins(bool includeDisplays) const
 {
     std::vector<int> disabledPins;
 
@@ -496,8 +506,11 @@ const std::vector<int> Gpio::getDisabledPins() const
         break;
     }
 
-    addSsd1306DisplayPins(_preferences, disabledPins, preference_ssd1306_enabled, preference_ssd1306_sda, preference_ssd1306_scl);
-    addSsd1306DisplayPins(_preferences, disabledPins, preference_ssd1306_second_enabled, preference_ssd1306_second_sda, preference_ssd1306_second_scl);
+    if(includeDisplays)
+    {
+        addSsd1306DisplayPins(_preferences, disabledPins, preference_ssd1306_enabled, preference_ssd1306_sda, preference_ssd1306_scl);
+        addSsd1306DisplayPins(_preferences, disabledPins, preference_ssd1306_second_enabled, preference_ssd1306_second_sda, preference_ssd1306_second_scl);
+    }
 
     Log->print("GPIO Boot button and Ethernet disabled pins:");
     for_each_n(disabledPins.begin(), disabledPins.size(),
@@ -508,6 +521,33 @@ const std::vector<int> Gpio::getDisabledPins() const
     });
     Log->println();
     return disabledPins;
+}
+
+bool Gpio::validAccessoryPins(const std::vector<PinEntry>& roles, int ledPin, const std::vector<int>& displayPins) const
+{
+    auto claimed = getDisabledPins(false);
+    const auto claimOutput = [&](int pin)
+    {
+        if(std::find(_availablePins.begin(), _availablePins.end(), pin) == _availablePins.end() ||
+           !GPIO_IS_VALID_OUTPUT_GPIO(pin) || std::find(claimed.begin(), claimed.end(), pin) != claimed.end())
+        {
+            return false;
+        }
+        claimed.push_back(pin);
+        return true;
+    };
+    for(int pin : displayPins)
+    {
+        if(!claimOutput(pin)) return false;
+    }
+    if(ledPin != -1 && !claimOutput(ledPin)) return false;
+    for(const auto& entry : roles)
+    {
+        if(entry.role == PinRole::Ws2812Data || entry.role == PinRole::Ssd1306I2c ||
+           entry.role == PinRole::Disabled || entry.role == PinRole::Ethernet) continue;
+        if(std::find(claimed.begin(), claimed.end(), entry.pin) != claimed.end()) return false;
+    }
+    return true;
 }
 
 void Gpio::savePinConfiguration(const std::vector<PinEntry> &pinConfiguration)
@@ -528,7 +568,8 @@ void Gpio::savePinConfiguration(const std::vector<PinEntry> &pinConfiguration)
 
         if(entry.role == PinRole::Ws2812Data)
         {
-            ws2812Pin = entry.pin;
+            if(std::find(disabledPins.begin(), disabledPins.end(), entry.pin) == disabledPins.end())
+                ws2812Pin = entry.pin;
             Log->print("Role: ");
             Log->println(getRoleDescription(entry.role));
             continue;

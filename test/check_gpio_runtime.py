@@ -1,4 +1,4 @@
-"""Run the actual ISR handoff and checkbox helper against small host doubles."""
+"""Exercise GPIO handoff, pin validation and manual pairing with host doubles."""
 import subprocess
 import tempfile
 from pathlib import Path
@@ -23,9 +23,14 @@ assert function("src/Gpio.cpp", "void Gpio::update(").index("pollInputs();") < f
 
 source = r'''
 #include <cassert>
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
+using String = std::string;
+enum class PinRole { Disabled, Ethernet, Ws2812Data, Ssd1306I2c, GeneralOutput };
+struct PinEntry { uint8_t pin; PinRole role; };
+#define GPIO_IS_VALID_OUTPUT_GPIO(pin) ((pin) != 46)
 bool inIsr = false;
 struct portMUX_TYPE { bool held = false; };
 void enter(portMUX_TYPE* mux) { assert(!mux->held); mux->held = true; }
@@ -39,6 +44,12 @@ struct Gpio {
     static bool _inputPollPending;
     static portMUX_TYPE _inputPollMux;
     int polls = 0;
+    const std::vector<uint8_t> _availablePins = {4, 5, 6, 7, 8, 46, 48};
+    std::vector<int> getDisabledPins(bool displays) const {
+        assert(!displays);
+        return {8};
+    }
+    bool validAccessoryPins(const std::vector<PinEntry>&, int, const std::vector<int>&) const;
     void onTimer() { assert(!inIsr && !_inputPollMux.held); ++polls; }
     static void isrOnTimer();
     void pollInputs();
@@ -58,12 +69,38 @@ struct PsychicRequest {
         return found;
     }
     bool hasParam(const char* key) { return !getAllParam(key).empty(); }
+    const PsychicWebParameter* getParam(const char* key) {
+        auto found = getAllParam(key);
+        return found.empty() ? nullptr : found.front();
+    }
 };
-struct WebCfgServer { bool isParameterTrue(PsychicRequest*, const char*); };
+struct Preferences {
+    static inline int writes = 0;
+    static inline bool ultra = false;
+    void begin(const char*, bool) {}
+    void end() {}
+    void putBytes(const char*, const uint8_t*, size_t) { ++writes; }
+    void putBool(const char*, bool value) { ultra = value; ++writes; }
+};
+struct {
+    void print(const char*) {}
+    void println(const char*) {}
+} logger, *Log = &logger;
+static constexpr int advancedSettings = 0, advancedSettingsCount = 0;
+struct WebCfgServer {
+    struct ProcessArgsState { bool restartServicesNoReconnect = false; };
+    bool isParameterTrue(PsychicRequest*, const char*);
+    bool processAdvancedArgs(PsychicRequest*, ProcessArgsState&, String&);
+    bool processEspHomeProxyArgs(PsychicRequest*, ProcessArgsState&, String&) { return true; }
+    void applySettings(PsychicRequest*, int, int, ProcessArgsState&) {}
+};
 '''
 source += function("src/Gpio.cpp", "void Gpio::isrOnTimer(")
 source += function("src/Gpio.cpp", "void Gpio::pollInputs(")
+source += function("src/Gpio.cpp", "bool Gpio::validAccessoryPins(")
 source += function("src/WebCfgServer.cpp", "bool WebCfgServer::isParameterTrue(")
+source += '\n#include "util/HexDecode.h"\n'
+source += function("src/WebCfgServerAdvanced.cpp", "bool WebCfgServer::processAdvancedArgs(")
 source += r'''
 int main() {
     Gpio gpio;
@@ -94,12 +131,39 @@ int main() {
     assert(!web.isParameterTrue(&request, "SSD2ENA"));
     request.params = {{"SSDENA", "1"}, {"SSDENA", "0"}};
     assert(web.isParameterTrue(&request, "SSDENA"));
+
+    assert(gpio.validAccessoryPins({}, 48, {4, 5, 6, 7}));
+    assert(!gpio.validAccessoryPins({}, 4, {4, 5}));
+    assert(!gpio.validAccessoryPins({}, 48, {4, 5, 5, 6}));
+    assert(!gpio.validAccessoryPins({}, -1, {4, 8}));
+    assert(!gpio.validAccessoryPins({}, -1, {4, 35}));
+    assert(!gpio.validAccessoryPins({}, -1, {4, -1}));
+    assert(!gpio.validAccessoryPins({}, 46, {}));
+    assert(!gpio.validAccessoryPins({{4, PinRole::GeneralOutput}}, 48, {4, 5}));
+
+    String message;
+    WebCfgServer::ProcessArgsState state;
+    request.params = {{"LCKMANPAIR", "0"}, {"LCKMANPAIR", "1"}, {"LCKISULTRA", "1"},
+                      {"LCKBLEADDR", "a1b2C3d4E5f6"}, {"LCKAUTHID", "abcd1234"},
+                      {"LCKSECRETK", std::string(64, 'f')}, {"OPNMANPAIR", "1"}};
+    assert(!web.processAdvancedArgs(&request, state, message));
+    assert(!state.restartServicesNoReconnect && Preferences::writes == 0);
+    request.params.pop_back();
+    assert(web.processAdvancedArgs(&request, state, message));
+    assert(state.restartServicesNoReconnect && Preferences::writes == 6 && Preferences::ultra);
+
+    uint8_t permissions[104];
+    assert(decodeHex(std::string(208, 'a').c_str(), permissions, sizeof permissions));
+    assert(permissions[103] == 0xaa);
+    assert(!decodeHex("a", permissions, 1));
+    assert(!decodeHex("ax", permissions, 1));
 }
 '''
 with tempfile.TemporaryDirectory(prefix="nuki-gpio-check-") as folder:
     cpp = Path(folder) / "check.cpp"
     binary = Path(folder) / "check"
     cpp.write_text(source, encoding="utf-8")
-    subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(binary)], check=True)
+    subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(root / "src"),
+                    str(cpp), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-print("PASS: actual ISR-to-worker handoff, coalesced polls and duplicate checkbox values")
+print("PASS: GPIO handoff, exclusive pin ownership, checkbox handling and validated pairing")

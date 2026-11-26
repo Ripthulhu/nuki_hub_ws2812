@@ -44,7 +44,7 @@ esp_err_t WebCfgServer::buildNetworkConfigHtml(PsychicRequest *request, PsychicR
     printSetting(&response, networkSettings, networkSettingsCount, "HOSTNAME");
     printDropDown(&response, "NWHW", "Network hardware", String(_preferences->getInt(preference_network_hardware)), getNetworkDetectionOptions(), "");
     printSetting(&response, networkSettings, networkSettingsCount, "HASSCUURL");
-    printSetting(&response, networkSettings, networkSettingsCount, "CHECKUPDATE");
+    if(NUKI_HUB_STOCK_OTA_ENABLED) printSetting(&response, networkSettings, networkSettingsCount, "CHECKUPDATE");
     response.print("</table>");
     response.print("<h3>Wi-Fi and connection</h3>");
     response.print("<table>");

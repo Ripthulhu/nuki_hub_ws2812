@@ -1,4 +1,6 @@
 #include "WebCfgServer.h"
+#include <cstdlib>
+#include "driver/gpio.h"
 #include "WebCfgServerConstants.h"
 #include "PreferencesKeys.h"
 #include "Logger.h"
@@ -104,7 +106,7 @@ esp_err_t WebCfgServer::buildGpioConfigHtml(PsychicRequest *request, PsychicResp
     return response.endSend();
 }
 
-void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* resp)
+bool WebCfgServer::processGpioArgs(PsychicRequest *request)
 {
     std::vector<PinEntry> pinConfiguration;
     int ws2812Pin = -1;
@@ -125,10 +127,16 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
     Ws2812StatusLed::loadEffects(_preferences, ws2812Effects);
     Ws2812StatusLed::loadBrightnesses(_preferences, ws2812Brightnesses, ws2812Brightness);
 
-    if(request->hasParam("RETGPIO"))
+    const auto readPin = [request](const char* key, int current)
     {
-        _preferences->putBool(preference_retain_gpio, isParameterTrue(request, "RETGPIO"));
-    }
+        const auto* param = request->getParam(key);
+        if(param == nullptr) return current;
+        const String value = param->value();
+        const char* text = value.c_str();
+        char* end;
+        long pin = std::strtol(text, &end, 10);
+        return end != text && *end == '\0' && pin >= 0 && pin < GPIO_NUM_MAX ? static_cast<int>(pin) : -1;
+    };
     if(request->hasParam("WSBRIGHT"))
     {
         ws2812Brightness = constrain(request->getParam("WSBRIGHT")->value().toInt(), 1L, 255L);
@@ -151,15 +159,15 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
         }
     }
     if(request->hasParam("SSDENA")) ssd1306Enabled = isParameterTrue(request, "SSDENA");
-    if(request->hasParam("SSDSDA")) ssd1306Sda = request->getParam("SSDSDA")->value().toInt();
-    if(request->hasParam("SSDSCL")) ssd1306Scl = request->getParam("SSDSCL")->value().toInt();
+    ssd1306Sda = readPin("SSDSDA", ssd1306Sda);
+    ssd1306Scl = readPin("SSDSCL", ssd1306Scl);
     if(request->hasParam("SSDADDR")) ssd1306Address = request->getParam("SSDADDR")->value().toInt();
     if(ssd1306Address < 1 || ssd1306Address > 127) ssd1306Address = 60;
     if(request->hasParam("SSDCLK")) ssd1306Clock = request->getParam("SSDCLK")->value().toInt();
     if(ssd1306Clock != 100000 && ssd1306Clock != 400000 && ssd1306Clock != 1000000) ssd1306Clock = 400000;
     if(request->hasParam("SSD2ENA")) ssd1306SecondEnabled = isParameterTrue(request, "SSD2ENA");
-    if(request->hasParam("SSD2SDA")) ssd1306SecondSda = request->getParam("SSD2SDA")->value().toInt();
-    if(request->hasParam("SSD2SCL")) ssd1306SecondScl = request->getParam("SSD2SCL")->value().toInt();
+    ssd1306SecondSda = readPin("SSD2SDA", ssd1306SecondSda);
+    ssd1306SecondScl = readPin("SSD2SCL", ssd1306SecondScl);
     if(request->hasParam("SSD2ADDR")) ssd1306SecondAddress = request->getParam("SSD2ADDR")->value().toInt();
     if(ssd1306SecondAddress < 1 || ssd1306SecondAddress > 127) ssd1306SecondAddress = 60;
     testWs2812 = request->hasParam("WSTEST");
@@ -175,7 +183,7 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
         if(role == PinRole::Ws2812Data)
         {
             // A single LED data output is supported.
-            if(ws2812Pin >= 0) continue;
+            if(ws2812Pin >= 0) return false;
             ws2812Pin = pin;
         }
         if(role != PinRole::Disabled && role != PinRole::Ssd1306I2c)
@@ -187,6 +195,15 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
         }
     }
 
+    std::vector<int> displayPins;
+    if(ssd1306Enabled) displayPins.insert(displayPins.end(), {ssd1306Sda, ssd1306Scl});
+    if(ssd1306SecondEnabled) displayPins.insert(displayPins.end(), {ssd1306SecondSda, ssd1306SecondScl});
+    if(!_gpio->validAccessoryPins(pinConfiguration, ws2812Pin, displayPins)) return false;
+
+    if(request->hasParam("RETGPIO"))
+    {
+        _preferences->putBool(preference_retain_gpio, isParameterTrue(request, "RETGPIO"));
+    }
     _preferences->putInt(preference_ws2812_brightness, ws2812Brightness);
     _preferences->putBool(preference_ssd1306_enabled, ssd1306Enabled);
     _preferences->putInt(preference_ssd1306_sda, ssd1306Sda);
@@ -208,6 +225,7 @@ void WebCfgServer::processGpioArgs(PsychicRequest *request, PsychicResponse* res
     {
         _gpio->testStatusDisplay();
     }
+    return true;
 }
 
 const std::vector<std::pair<String, String>> WebCfgServer::getGpioOptions() const

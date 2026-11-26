@@ -8,6 +8,8 @@
 
 #ifndef NUKI_HUB_UPDATER
 #include "BlePresence.h"
+#include "util/HexDecode.h"
+#include <sodium.h>
 
 static const Setting advancedSettings[] =
 {
@@ -17,7 +19,6 @@ static const Setting advancedSettings[] =
     {"TSKNUKI", "Task size Nuki (min 8192, max 65536)", preference_task_size_nuki, SettingType::Int, NUKI_TASK_SIZE, 8192, 65536, 6, "", SettingEffect::ConfigChanged},
     {"BLEGENTIMEOUT", "BLE General timeout in ms (min 10000, max 65536)", preference_ble_general_timeout, SettingType::Int, 10000, 3000, 65536, 6, "", SettingEffect::None},
     {"BLECMDTIMEOUT", "BLE Command timeout in ms (min 3000, max 65536)", preference_ble_command_timeout, SettingType::Int, 3000, 3000, 65536, 6, "", SettingEffect::None},
-    {"BLEPRESENCE", "Enable BLE advertisement forwarding over MQTT", preference_ble_presence, SettingType::Bool, 0, 0, 0, 0, "", SettingEffect::ConfigChanged},
     {"BUFFSIZE", "Char buffer size (min 4096, max 65536)", preference_buffer_size, SettingType::Int, CHAR_BUFFER_SIZE, 4096, 65536, 6, "", SettingEffect::ConfigChanged},
     {"BTLPRST", "Enable Bootloop prevention (Try to reset these settings to default on bootloop)", preference_enable_bootloop_reset, SettingType::Bool, 0, 0, 0, 0, "", SettingEffect::None},
     {"DISNTWNOCON", "Disable Network if not connected within 60s", preference_disable_network_not_connected, SettingType::Bool, 0, 0, 0, 0, "", SettingEffect::RestartReconnect},
@@ -63,7 +64,10 @@ esp_err_t WebCfgServer::buildAdvancedConfigHtml(PsychicRequest *request, Psychic
     response.print("</td></tr>");
     printSetting(&response, advancedSettings, advancedSettingsCount, "BLEGENTIMEOUT");
     printSetting(&response, advancedSettings, advancedSettingsCount, "BLECMDTIMEOUT");
-    printSetting(&response, advancedSettings, advancedSettingsCount, "BLEPRESENCE");
+    printCheckBox(&response, "BLEPRESENCE", "Enable ESPHome BLE proxy",
+                  _preferences->getBool(preference_esphome_proxy_enabled, false), "");
+    printInputField(&response, "BLEPROXYKEY", "ESPHome encryption key (leave blank to keep current)", "",
+                    44, "", true);
     printParameter(&response, "BLE scanner address", BlePresence::scannerAddress().c_str(), "", "");
     printSetting(&response, advancedSettings, advancedSettingsCount, "SHOWSECRETS");
     if(_preferences->getBool(preference_lock_enabled, true))
@@ -170,90 +174,71 @@ esp_err_t WebCfgServer::processFactoryReset(PsychicRequest *request, PsychicResp
     return res;
 }
 
-void WebCfgServer::processAdvancedArgs(PsychicRequest *request, ProcessArgsState& state, String& message)
+bool WebCfgServer::processEspHomeProxyArgs(PsychicRequest* request, ProcessArgsState& state, String& message)
 {
-    bool manPairLck = false;
-    bool manPairOpn = false;
+    if(!request->hasParam("BLEPRESENCE")) return true;
+    const auto* input = request->getParam("BLEPROXYKEY");
+    const bool enabled = isParameterTrue(request, "BLEPRESENCE");
+    const bool newKey = input != nullptr && input->value().length() != 0;
+    uint8_t key[EspHomeProxy::KeySize];
+    if((newKey && !EspHomeProxy::decodeKey(input->value().c_str(), key)) ||
+       (enabled && !newKey && _preferences->getBytesLength(preference_esphome_proxy_key) != sizeof(key)))
+    {
+        sodium_memzero(key, sizeof(key));
+        message = "ESPHome BLE proxy requires a base64-encoded 32-byte encryption key.";
+        return false;
+    }
+    if(newKey)
+    {
+        const size_t written = _preferences->putBytes(preference_esphome_proxy_key, key, sizeof(key));
+        sodium_memzero(key, sizeof(key));
+        if(written != sizeof(key))
+        {
+            message = "Could not store the ESPHome encryption key.";
+            return false;
+        }
+        state.configChanged = true;
+    }
+    if(enabled != _preferences->getBool(preference_esphome_proxy_enabled, false))
+    {
+        if(_preferences->putBool(preference_esphome_proxy_enabled, enabled) == 0)
+        {
+            message = "Could not save the ESPHome proxy setting.";
+            return false;
+        }
+        state.configChanged = true;
+    }
+    return true;
+}
+
+bool WebCfgServer::processAdvancedArgs(PsychicRequest *request, ProcessArgsState& state, String& message)
+{
+    const bool manPairLck = isParameterTrue(request, "LCKMANPAIR");
+    const bool manPairOpn = isParameterTrue(request, "OPNMANPAIR");
     unsigned char currentBleAddress[6];
-    unsigned char authorizationId[4] = {0x00};
-    unsigned char secretKeyK[32] = {0x00};
+    unsigned char authorizationId[4];
+    unsigned char secretKeyK[32];
     unsigned char pincode[2] = {0x00};
     unsigned char ultraPincode[4] = {0x00};
-    bool isUltra = false;
     unsigned char currentBleAddressOpn[6];
-    unsigned char authorizationIdOpn[4] = {0x00};
-    unsigned char secretKeyKOpn[32] = {0x00};
-    String value;
+    unsigned char authorizationIdOpn[4];
+    unsigned char secretKeyKOpn[32];
+    const auto readHex = [request](const char* key, auto& bytes)
+    {
+        const auto* param = request->getParam(key);
+        return param != nullptr && decodeHex(param->value().c_str(), bytes, sizeof(bytes));
+    };
+    if((manPairLck && (!readHex("LCKBLEADDR", currentBleAddress) ||
+                      !readHex("LCKSECRETK", secretKeyK) || !readHex("LCKAUTHID", authorizationId))) ||
+       (manPairOpn && (!readHex("OPNBLEADDR", currentBleAddressOpn) ||
+                      !readHex("OPNSECRETK", secretKeyKOpn) || !readHex("OPNAUTHID", authorizationIdOpn))))
+    {
+        message = "Settings were not saved. Pairing requires a 12-digit BLE address, a 64-digit secret key and an 8-digit authorization ID, all in hexadecimal.";
+        return false;
+    }
 
+    if(!processEspHomeProxyArgs(request, state, message)) return false;
     applySettings(request, advancedSettings, advancedSettingsCount, state);
-
-    if(request->hasParam( "LCKMANPAIR") && (value == "1"))
-    {
-        manPairLck = true;
-    }
-
-    if(request->hasParam("OPNMANPAIR") && (value == "1"))
-    {
-        manPairOpn = true;
-    }
-
-    if(request->hasParam("LCKBLEADDR"))
-    {
-        value = request->getParam("LCKBLEADDR")->value();
-        if(value.length() == 12) for(int i=0; i<value.length(); i+=2)
-            {
-                currentBleAddress[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-            }
-    }
-
-    if(request->hasParam("LCKSECRETK"))
-    {
-        value = request->getParam("LCKSECRETK")->value();
-        if(value.length() == 64) for(int i=0; i<value.length(); i+=2)
-        {
-            secretKeyK[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-        }
-    }
-
-    if(request->hasParam("LCKAUTHID"))
-    {
-        value = request->getParam("LCKAUTHID")->value();
-        if(value.length() == 8) for(int i=0; i<value.length(); i+=2)
-        {
-            authorizationId[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-        }
-    }
-    else if(request->hasParam("LCKISULTRA") && (value == "1"))
-    {
-        isUltra = true;
-    }
-
-    if(request->hasParam("OPNBLEADDR"))
-    {
-        value = request->getParam("OPNBLEADDR")->value();
-        if(value.length() == 12) for(int i=0; i<value.length(); i+=2)
-        {
-            currentBleAddressOpn[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-        }
-    }
-
-    if(request->hasParam("OPNSECRETK"))
-    {
-        value = request->getParam("OPNSECRETK")->value();
-        if(value.length() == 64) for(int i=0; i<value.length(); i+=2)
-        {
-            secretKeyKOpn[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-        }
-    }
-
-    if(request->hasParam("OPNAUTHID"))
-    {
-        value = request->getParam("OPNAUTHID")->value();
-        if(value.length() == 8) for(int i=0; i<value.length(); i+=2)
-        {
-            authorizationIdOpn[(i/2)] = std::stoi(value.substring(i, i+2).c_str(), nullptr, 16);
-        }
-    }
 
     if(manPairLck)
     {
@@ -265,7 +250,7 @@ void WebCfgServer::processAdvancedArgs(PsychicRequest *request, ProcessArgsState
         nukiBlePref.putBytes("authorizationId", authorizationId, 4);
         nukiBlePref.putBytes("securityPinCode", pincode, 2);
         nukiBlePref.putBytes("ultraPinCode", ultraPincode, 4);
-        nukiBlePref.putBool("isUltra", isUltra);
+        nukiBlePref.putBool("isUltra", isParameterTrue(request, "LCKISULTRA"));
 
         nukiBlePref.end();
         Log->print("Setting changed: ");
@@ -287,6 +272,7 @@ void WebCfgServer::processAdvancedArgs(PsychicRequest *request, ProcessArgsState
         Log->println("Opener pairing data");
         state.restartServicesNoReconnect = true;
     }
+    return true;
 }
 
 #endif

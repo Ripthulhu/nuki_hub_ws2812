@@ -59,7 +59,7 @@ esp_err_t WebCfgServer::buildMqttConfigHtml(PsychicRequest *request, PsychicResp
     response.print("<table>");
     printCheckBox(&response, "CONFNHPUB", "Publish Nuki Hub configuration information", _preferences->getBool(preference_publish_config, false), "");
     printCheckBox(&response, "CONFNHCTRL", "Modify Nuki Hub configuration over MQTT", _preferences->getBool(preference_config_from_mqtt, false), "");
-    printSetting(&response, mqttSettings, mqttSettingsCount, "UPDATEMQTT");
+    if(NUKI_HUB_STOCK_OTA_ENABLED) printSetting(&response, mqttSettings, mqttSettingsCount, "UPDATEMQTT");
     printSetting(&response, mqttSettings, mqttSettingsCount, "MQTTLOG");
     printSetting(&response, mqttSettings, mqttSettingsCount, "DISNONJSON");
     response.print("</table>");

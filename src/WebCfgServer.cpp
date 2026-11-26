@@ -1051,7 +1051,10 @@ void WebCfgServer::initialize()
 
             if (value == "savegpiocfg")
             {
-                processGpioArgs(request, resp);
+                if(!processGpioArgs(request))
+                {
+                    return buildConfirmHtml(request, resp, "GPIO settings were not saved. Each enabled display and LED needs its own available GPIO pins.", 3, true, "/get?page=gpiocfg");
+                }
                 esp_err_t res = buildConfirmHtml(request, resp, "Saving GPIO configuration. Restarting.", 3, true);
                 Log->println("Restarting");
                 waitAndProcess(true, 1000);
@@ -1641,7 +1644,7 @@ esp_err_t WebCfgServer::buildHtml(PsychicRequest *request, PsychicResponse* resp
         }
     }
     printParameter(&response, "Firmware", NUKI_HUB_VERSION, "/get?page=info", "firmware");
-    if(_preferences->getBool(preference_check_updates))
+    if(NUKI_HUB_STOCK_OTA_ENABLED && _preferences->getBool(preference_check_updates))
     {
         printParameter(&response, "Latest Firmware", _preferences->getString(preference_latest_version).c_str(), "/get?page=ota", "ota");
     }
@@ -1851,11 +1854,11 @@ bool WebCfgServer::processArgs(PsychicRequest *request, PsychicResponse* resp, S
 {
     ProcessArgsState state;
 
+    if(!processAdvancedArgs(request, state, message)) return false;
     processMqttArgs(request, state, message);
     processNetworkArgs(request, state, message);
     processCredentialsArgs(request, state, message);
     processNukiArgs(request, state, message);
-    processAdvancedArgs(request, state, message);
 
     if(state.clearSession)
     {
