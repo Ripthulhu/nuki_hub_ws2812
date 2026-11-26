@@ -16,7 +16,8 @@
 
 namespace BleScanner {
 
-Scanner::Scanner(int reservedSubscribers) {
+Scanner::Scanner(int reservedSubscribers, bool filterToWhitelist)
+    : filterToWhitelist(filterToWhitelist) {
   subscribers.reserve(reservedSubscribers);
 }
 
@@ -41,6 +42,9 @@ void Scanner::initialize(const std::string& deviceName, const bool wantDuplicate
   }
 
   bleScan = NimBLEDevice::getScan();
+  if (!filterToWhitelist) {
+    bleScan->setFilterPolicy(BLE_HCI_SCAN_FILT_NO_WL);
+  }
 
   #ifndef BLESCANNER_USE_LATEST_NIMBLE
   bleScan->setAdvertisedDeviceCallbacks(this, wantDuplicates);
@@ -102,6 +106,7 @@ void Scanner::onResult(const NimBLEAdvertisedDevice* advertisedDevice) {
 }
 
 void Scanner::whitelist(BLEAddress bleAddress) {
+  if (!filterToWhitelist) return;
   NimBLEDevice::whiteListAdd(bleAddress);   
   bleScan->setFilterPolicy(BLE_HCI_SCAN_FILT_USE_WL);
 }

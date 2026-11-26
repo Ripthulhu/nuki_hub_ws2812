@@ -24,7 +24,7 @@ namespace BleScanner {
 
 class Scanner : public Publisher, BLEAdvertisedDeviceCallbacks {
   public:
-    Scanner(int reservedSubscribers = 10);
+    Scanner(int reservedSubscribers = 10, bool filterToWhitelist = true);
     ~Scanner();
 
     static Scanner& instance() {
@@ -99,6 +99,7 @@ class Scanner : public Publisher, BLEAdvertisedDeviceCallbacks {
     std::vector<Subscriber*> subscribers;
     uint16_t scanErrors = 0;
     bool scanningEnabled = true;
+    const bool filterToWhitelist;
 };
 
 } // namespace BleScanner

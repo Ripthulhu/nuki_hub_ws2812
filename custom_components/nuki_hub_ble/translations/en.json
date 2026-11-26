@@ -1,0 +1,20 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add a Nuki Hub BLE receiver",
+        "description": "Find the BLE scanner address under Advanced Configuration on the hub.",
+        "data": {
+          "name": "Receiver name",
+          "mac": "BLE scanner address"
+        }
+      }
+    },
+    "error": {
+      "invalid_mac": "Enter the scanner address as six pairs of hex digits separated by colons."
+    },
+    "abort": {
+      "already_configured": "This receiver is already configured."
+    }
+  }
+}

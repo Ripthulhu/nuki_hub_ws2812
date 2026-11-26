@@ -184,6 +184,12 @@ uint16_t NetworkDevice::mqttPublish(const char *topic, uint8_t qos, bool retain,
     return client->publish(topic, qos, retain, payload, length);
 }
 
+bool NetworkDevice::mqttQueueEmpty() const
+{
+    MqttClient* client = getMqttClient();
+    return client != nullptr && client->queueSize() == 0;
+}
+
 bool NetworkDevice::mqttConnected() const
 {
     MqttClient* client = getMqttClient();

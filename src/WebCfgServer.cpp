@@ -40,6 +40,7 @@ static esp_hosted_coprocessor_fwver_t host_version_struct = {
 #endif
 
 #ifndef NUKI_HUB_UPDATER
+#include "BlePresence.h"
 #include <HTTPClient.h>
 #include <NetworkClientSecure.h>
 #include "ArduinoJson.h"
@@ -3643,6 +3644,15 @@ bool WebCfgServer::processArgs(PsychicRequest *request, PsychicResponse* resp, S
             }
         }
     }
+    if(request->hasParam("BLEPRESENCE"))
+    {
+        const bool enabled = isParameterTrue(request, "BLEPRESENCE");
+        if(_preferences->getBool(preference_ble_presence, false) != enabled)
+        {
+            _preferences->putBool(preference_ble_presence, enabled);
+            configChanged = true;
+        }
+    }
     if(request->hasParam("BLEGENTIMEOUT"))
     {
         value = request->getParam("BLEGENTIMEOUT")->value();
@@ -5678,6 +5688,8 @@ esp_err_t WebCfgServer::buildAdvancedConfigHtml(PsychicRequest *request, Psychic
     printInputField(&response, "TSKNUKI", "Task size Nuki (min 8192, max 65536)", _preferences->getInt(preference_task_size_nuki, NUKI_TASK_SIZE), 6, "");
     printInputField(&response, "BLEGENTIMEOUT", "BLE General timeout in ms (min 10000, max 65536)", _preferences->getInt(preference_ble_general_timeout, 10000), 6, "");
     printInputField(&response, "BLECMDTIMEOUT", "BLE Command timeout in ms (min 3000, max 65536)", _preferences->getInt(preference_ble_command_timeout, 3000), 6, "");
+    printCheckBox(&response, "BLEPRESENCE", "Enable BLE advertisement forwarding over MQTT", _preferences->getBool(preference_ble_presence, false), "");
+    printParameter(&response, "BLE scanner address", BlePresence::scannerAddress().c_str(), "", "");
     printInputField(&response, "ALMAX", "Max auth log entries (min 1, max 100)", _preferences->getInt(preference_authlog_max_entries, MAX_AUTHLOG), 3, "id=\"inputmaxauthlog\"");
     printInputField(&response, "KPMAX", "Max keypad entries (min 1, max 200)", _preferences->getInt(preference_keypad_max_entries, MAX_KEYPAD), 3, "id=\"inputmaxkeypad\"");
     printInputField(&response, "TCMAX", "Max timecontrol entries (min 1, max 100)", _preferences->getInt(preference_timecontrol_max_entries, MAX_TIMECONTROL), 3, "id=\"inputmaxtimecontrol\"");

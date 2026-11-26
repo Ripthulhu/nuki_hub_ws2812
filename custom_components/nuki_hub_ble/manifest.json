@@ -1,0 +1,11 @@
+{
+  "domain": "nuki_hub_ble",
+  "name": "Nuki Hub BLE Receiver",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["bluetooth", "mqtt"],
+  "documentation": "https://github.com/Ripthulhu/nuki_hub_ws2812/blob/ws2812-status-led/FORK_NOTES.md",
+  "integration_type": "hub",
+  "iot_class": "local_push",
+  "version": "0.1.0"
+}

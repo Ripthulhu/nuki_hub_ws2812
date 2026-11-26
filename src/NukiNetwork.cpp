@@ -190,6 +190,11 @@ const String NukiNetwork::localIP()
     return _device->localIP();
 }
 
+NetworkDevice* NukiNetwork::device()
+{
+    return _device;
+}
+
 #ifdef NUKI_HUB_UPDATER
 void NukiNetwork::initialize()
 {

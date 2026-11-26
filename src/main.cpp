@@ -50,11 +50,14 @@ bool nuki_hub_https_server_enabled = false;
 #include "RestartReason.h"
 #include "EspMillis.h"
 #include "NimBLEDevice.h"
+#include "BlePresence.h"
+#include <new>
 #include "ImportExport.h"
 
 NukiNetworkLock* networkLock = nullptr;
 NukiNetworkOpener* networkOpener = nullptr;
 BleScanner::Scanner* bleScanner = nullptr;
+static BlePresence* blePresence = nullptr;
 NukiWrapper* nuki = nullptr;
 NukiOfficial* nukiOfficial = nullptr;
 NukiOpenerWrapper* nukiOpener = nullptr;
@@ -826,8 +829,9 @@ void restartServices(bool reconnect)
         hostedInitBLE();
         #endif
 		Log->println("Restarting BLE Scanner");
-        bleScanner = new BleScanner::Scanner();
+        bleScanner = new BleScanner::Scanner(10, blePresence == nullptr);
         bleScanner->initialize("NukiHub", true, 40, 40);
+        if(blePresence != nullptr) bleScanner->subscribe(blePresence);
         bleScanner->setScanDuration(0);
         bleScannerStarted = true;
         Log->println("Restarting BLE Scanner done");
@@ -1043,6 +1047,8 @@ void processNetworkTask(const bool& firstRun)
 
     updateWebSerial(connected);
     updateNukiNetwork(connected);
+    if(blePresence != nullptr && network->mqttConnectionState() == 2)
+        blePresence->publish(*network->device());
 #endif
 }
 
@@ -1739,10 +1745,13 @@ void setup()
 
     if(lockEnabled || openerEnabled)
     {
-        bleScanner = new BleScanner::Scanner();
+        if(preferences->getBool(preference_ble_presence, false))
+            blePresence = new(std::nothrow) BlePresence();
+        bleScanner = new BleScanner::Scanner(10, blePresence == nullptr);
         // Scan interval and window according to Nuki recommendations:
         // https://developer.nuki.io/t/bluetooth-specification-questions/1109/27
         bleScanner->initialize("NukiHub", true, 40, 40);
+        if(blePresence != nullptr) bleScanner->subscribe(blePresence);
         bleScanner->setScanDuration(0);
         bleScannerStarted = true;
     }

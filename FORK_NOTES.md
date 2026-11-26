@@ -67,16 +67,43 @@ inside an ESP-IDF critical section; display and LED updates have separate tasks.
 Native synchronization reference:
 https://docs.espressif.com/projects/esp-idf/en/v5.1.3/esp32/api-reference/system/freertos_idf.html#critical-sections
 
+## Bermuda BLE receiver
+
+The hub can share its existing passive scan with Home Assistant over MQTT.
+Enable **BLE advertisement forwarding over MQTT** under **Advanced Configuration**
+and reboot. The hub needs its MQTT connection and at least one enabled Nuki
+device. Copy the **BLE scanner address** from that page.
+
+Install the repository's `custom_components/nuki_hub_ble` in Home Assistant's
+`config/custom_components` directory and restart Home Assistant. Add **Nuki Hub
+BLE Receiver**, enter the scanner address and choose a name such as **Front Door
+BLE**. Assign the matching scanner in Home Assistant's **Bluetooth** integration
+to the front-door area. Assign the separate ESPHome proxy to **Living Room**,
+then select your beacon in Bermuda and observe its area while moving between them.
+Use an iBeacon or configure Home Assistant's Private BLE Device integration for
+supported phones that rotate their address.
+
+The receiver sends nearby legacy advertisements to your existing broker on
+`nukihub/ble/<SCANNER-ADDRESS>/v1` at QoS 0 without retention. Allow the hub to
+publish and Home Assistant to subscribe to that topic if your broker uses ACLs.
+The receiver reports up to 24 distinct addresses per half-second, keeps
+the latest sample per address, and skips busy MQTT queues. Tracking can miss
+packets while Nuki establishes connections or in crowded RF environments.
+Use this for presence and area automations that tolerate occasional stale data.
+
 ## Build and OTA
 
 ```sh
-make deps
+python3 -m pip install platformio==6.1.19 esptool
 make updater_esp32-s3-oct
 make esp32-s3-oct
 ```
 
 Application: `release/esp32s3oct/nuki_hub_esp32s3oct.bin`.
 Updater: `release/esp32s3oct/nuki_hub_updater_esp32s3oct.bin`.
+
+The fork workflow uses PlatformIO 6.1.19 to match the pinned ESP32 platform's
+SCons version.
 
 The partition layout remains app0=0x260000 bytes, updater app1=0x140000 bytes.
 CI reads both budgets from partitions.csv and checks both binaries. Having 16 MB

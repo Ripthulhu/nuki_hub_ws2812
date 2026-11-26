@@ -40,6 +40,7 @@ jobs:
           python3 test/check_fork.py
           python3 test/check_gpio_runtime.py
           python3 test/check_oled.py
+          python3 test/check_ble_presence.py
 
       - name: Cache PlatformIO
         uses: actions/cache@v4
@@ -53,7 +54,7 @@ jobs:
             ${{ runner.os }}-pio-s3-oct-
 
       - name: Install dependencies
-        run: make deps
+        run: python3 -m pip install platformio==6.1.19 esptool
 
       - name: Add CI build version
         env:
