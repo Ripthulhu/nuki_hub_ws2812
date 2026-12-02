@@ -13,8 +13,6 @@
 #include "networkDevices/W5500Definitions.h"
 
 Gpio* Gpio::_inst = nullptr;
-portMUX_TYPE Gpio::_inputPollMux = portMUX_INITIALIZER_UNLOCKED;
-bool Gpio::_inputPollPending = false;
 
 namespace
 {
@@ -138,7 +136,8 @@ void Gpio::onTimer()
             case PinRole::DoorSensorDoorClosedOnConnected:
                 if(isTriggered(entry))
                 {
-                    _inst->notify(getGpioAction(entry), entry.pin);
+                    const InputEvent event{getGpioAction(entry), entry.pin, xTaskGetTickCount()};
+                    xQueueSend(_inputEvents, &event, 0);
                 }
                 break;
             case PinRole::OutputHighLocked:
@@ -156,21 +155,23 @@ void Gpio::onTimer()
     }
 }
 
-void Gpio::isrOnTimer()
+void Gpio::sampleInputs(TimerHandle_t)
 {
-    // Callbacks may allocate or take driver mutexes; defer them to update().
-    portENTER_CRITICAL_ISR(&_inputPollMux);
-    _inputPollPending = true;
-    portEXIT_CRITICAL_ISR(&_inputPollMux);
+    _inst->onTimer();
 }
 
 void Gpio::pollInputs()
 {
-    portENTER_CRITICAL(&_inputPollMux);
-    bool pending = _inputPollPending;
-    _inputPollPending = false;
-    portEXIT_CRITICAL(&_inputPollMux);
-    if(pending) onTimer();
+    InputEvent event;
+    while(_inputEvents && xQueueReceive(_inputEvents, &event, 0) == pdTRUE)
+    {
+        // Never replay an old physical command after a long network stall.
+        if(xTaskGetTickCount() - event.sampled <= pdMS_TO_TICKS(5000))
+        {
+            notify(event.action, event.pin);
+            break;
+        }
+    }
 }
 
 void Gpio::init()
@@ -314,9 +315,15 @@ void Gpio::setPins()
     if(hasInputPin && _first)
     {
         _first = false;
-        _inst->timer = timerBegin(1000000);
-        timerAttachInterrupt(_inst->timer, isrOnTimer);
-        timerAlarm(_inst->timer, 100000, true, 0);
+        _inputEvents = xQueueCreate(32, sizeof(InputEvent));
+        TimerHandle_t timer = _inputEvents ? xTimerCreate("gpio-in", pdMS_TO_TICKS(100), pdTRUE, nullptr, sampleInputs) : nullptr;
+        if(!timer || xTimerStart(timer, 0) != pdPASS)
+        {
+            if(timer) xTimerDelete(timer, portMAX_DELAY);
+            if(_inputEvents) vQueueDelete(_inputEvents);
+            _inputEvents = nullptr;
+            Log->println("Could not start GPIO input sampling");
+        }
     }
 }
 
@@ -753,9 +760,9 @@ GpioAction Gpio::getGpioAction(const PinEntry& entry) const
         case PinRole::InputDeactivateCM:
             return GpioAction::DeactivateCM;
         case PinRole::DoorSensorDoorOpenOnConnected:
-            return digitalRead(entry.pin) == LOW ? GpioAction::DoorSensorOpen : GpioAction::DoorSensorClosed;
+            return (_triggerState[entry.pin] & 0x80) == 0 ? GpioAction::DoorSensorOpen : GpioAction::DoorSensorClosed;
         case PinRole::DoorSensorDoorClosedOnConnected:
-            return digitalRead(entry.pin) == LOW ? GpioAction::DoorSensorClosed : GpioAction::DoorSensorOpen;
+            return (_triggerState[entry.pin] & 0x80) == 0 ? GpioAction::DoorSensorClosed : GpioAction::DoorSensorOpen;
         case PinRole::GeneralInputPullDown:
         case PinRole::GeneralInputPullUp:
             return GpioAction::GeneralInput;

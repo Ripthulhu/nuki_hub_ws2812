@@ -31,9 +31,16 @@ struct PairingBytes
     uint8_t authorization[4];
 };
 
+inline bool validPairing(const PairingBytes& bytes)
+{
+    const PairingBytes empty{};
+    return std::memcmp(bytes.address, empty.address, sizeof(bytes.address)) != 0 &&
+           std::memcmp(bytes.key, empty.key, sizeof(bytes.key)) != 0;
+}
+
 inline bool decodePairing(const char* address, const char* key, const char* authorization, PairingBytes& bytes)
 {
     return decodeHex(address, bytes.address, sizeof(bytes.address)) &&
            decodeHex(key, bytes.key, sizeof(bytes.key)) &&
-           decodeHex(authorization, bytes.authorization, sizeof(bytes.authorization));
+           decodeHex(authorization, bytes.authorization, sizeof(bytes.authorization)) && validPairing(bytes);
 }

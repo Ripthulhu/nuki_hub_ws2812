@@ -63,8 +63,21 @@ void SerialReader::update()
 
         if(line == "savecfg")
         {
-            _importExport->importJson(json);
-            Serial.println("Configuration saved");
+            if(_deserializationError != 0)
+            {
+                Serial.println("Invalid configuration JSON; not saved");
+                return;
+            }
+            const JsonDocument result = _importExport->importJson(json);
+            bool changed;
+            if(ImportExport::importSucceeded(result, changed))
+                Serial.println(changed ? "Configuration saved" : "No settings changed");
+            else
+            {
+                Serial.println(changed ? "Configuration partially saved" : "Configuration not saved");
+                serializeJson(result, Serial);
+                Serial.println();
+            }
         }
 
         if(line == "-- NUKI HUB CONFIG END --")

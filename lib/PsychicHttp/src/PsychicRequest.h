@@ -132,6 +132,7 @@ class PsychicRequest
     PsychicWebParameter* addParam(PsychicWebParameter* param);
     PsychicWebParameter* addParam(const String& name, const String& value, bool decode = true, bool post = false);
     int params();
+    const std::list<PsychicWebParameter*>& parameters() { loadParams(); return _params; }
     bool hasParam(const char* key);
     bool hasParam(const char* key, bool isPost, bool isFile = false);
     PsychicWebParameter* getParam(const char* name);

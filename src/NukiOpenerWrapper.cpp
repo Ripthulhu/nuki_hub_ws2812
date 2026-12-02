@@ -574,6 +574,7 @@ bool NukiOpenerWrapper::updateKeyTurnerState()
         {
             _nextLockStateUpdateTs = espMillis() + (_retryLockstateCount * 333);
             _network->publishAvailability(false);
+            _gpio->setStatusDisplayOpenerStatus("OFFLINE");
         }
         if(_hasConnected)
         {

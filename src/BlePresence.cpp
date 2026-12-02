@@ -54,7 +54,9 @@ void BlePresence::onResult(const NimBLEAdvertisedDevice* device)
     portENTER_CRITICAL(&_mux);
     size_t slot = 0;
     while(slot < _count && (_observations[slot].address != sample.address ||
-                            _observations[slot].addressType != sample.addressType))
+                            _observations[slot].addressType != sample.addressType ||
+                            _observations[slot].size != sample.size ||
+                            memcmp(_observations[slot].data, sample.data, sample.size) != 0))
         ++slot;
     if(slot == _count)
     {

@@ -3,6 +3,7 @@
 #include "PreferencesKeys.h"
 #include "util/LowMemory.h"
 #include "Logger.h"
+#include <mbedtls/sha256.h>
 #include "RestartReason.h"
 extern bool timeSynced;
 
@@ -70,6 +71,7 @@ bool WebCfgServer::isAuthenticated(PsychicRequest *request, int type)
 esp_err_t WebCfgServer::logoutSession(PsychicRequest *request, PsychicResponse* resp)
 {
     Log->println("Logging out");
+    resp->setCookie("duoApproval", "", 0, "HttpOnly");
 
     if (!_isSSL)
     {
@@ -158,6 +160,65 @@ esp_err_t WebCfgServer::logoutSession(PsychicRequest *request, PsychicResponse* 
     return buildConfirmHtml(request, resp, "Logging out", 3, true);
 }
 
+static unsigned loginOptions(PsychicRequest* request)
+{
+    // The full token, including these UI preferences, is validated as the primary session.
+    const String id = request->getCookie("sessionId");
+    return id.length() == 33 && id[32] >= '0' && id[32] <= '3' ? id[32] - '0' : 0;
+}
+
+String WebCfgServer::approvalOwner(PsychicRequest* request, bool login)
+{
+    if(isAuthenticated(request)) return "s:" + request->getCookie("sessionId");
+    if(!login)
+    {
+        if(isAuthenticated(request, 1)) return "d:" + request->getCookie("duoId");
+        if(isAuthenticated(request, 2)) return "t:" + request->getCookie("totpId");
+        if(isAuthenticated(request, 3)) return "b:" + request->getCookie("bypassId");
+    }
+    return "browser"; // Basic/Digest without a session still requires the random challenge cookie.
+}
+
+static String approvalAction(PsychicRequest* request)
+{
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    bool ok = mbedtls_sha256_starts(&ctx, 0) == 0;
+    const auto field = [&](const String& value)
+    {
+        uint32_t length = value.length();
+        ok = ok && mbedtls_sha256_update(&ctx, reinterpret_cast<const uint8_t*>(&length), sizeof(length)) == 0 &&
+             mbedtls_sha256_update(&ctx, reinterpret_cast<const uint8_t*>(value.c_str()), length) == 0;
+    };
+    field(request->methodStr());
+    field(request->uri());
+    for(const auto* p : request->parameters())
+        if(p->isPost()) { field(p->name()); field(p->value()); }
+    uint8_t digest[32];
+    ok = ok && mbedtls_sha256_finish(&ctx, digest) == 0;
+    mbedtls_sha256_free(&ctx);
+    if(!ok) return {};
+    char hex[65];
+    for(size_t i = 0; i < sizeof(digest); ++i) snprintf(hex + 2*i, 3, "%02x", digest[i]);
+    return String(hex);
+}
+
+bool WebCfgServer::consumeApproval(PsychicRequest* request)
+{
+    const String cookie = request->getCookie("duoApproval");
+    return !cookie.isEmpty() && _importExport->consumeApproval(cookie, approvalOwner(request, false), approvalAction(request));
+}
+
+void WebCfgServer::replayFields(PsychicRequest* request, PsychicStreamResponse& response)
+{
+    for(const auto* p : request->parameters())
+    {
+        if((request->method() == HTTP_POST && !p->isPost()) || p->name() == "totpkey") continue;
+        response.print("<input type=\"hidden\" name=\"" + htmlEscape(p->name().c_str()) +
+                       "\" value=\"" + htmlEscape(p->value().c_str()) + "\">");
+    }
+}
+
 bool WebCfgServer::useTOTP(PsychicRequest *request)
 {
     // Use TOTP when Duo is not enabled; when both are enabled, use the method chosen at login.
@@ -167,12 +228,12 @@ bool WebCfgServer::useTOTP(PsychicRequest *request)
         return false;
     }
 
-    return !_duoEnabled || _importExport->_sessionsOpts[request->client()->localIP().toString() + "totp"].as<bool>();
+    return !_duoEnabled || isAuthenticated(request, 2) || (isAuthenticated(request) && (loginOptions(request) & 2));
 }
 
 int WebCfgServer::doAuthentication(PsychicRequest *request)
 {
-    if (!_network->isApOpen() && _preferences->getString(preference_bypass_proxy, "") != "" && request->client()->localIP().toString() == _preferences->getString(preference_bypass_proxy, ""))
+    if (!_network->isApOpen() && _preferences->getString(preference_bypass_proxy, "") != "" && request->client()->remoteIP().toString() == _preferences->getString(preference_bypass_proxy, ""))
     {
         return 4;
     }
@@ -225,17 +286,17 @@ int WebCfgServer::doAuthentication(PsychicRequest *request)
 
             if(_duoEnabled && isAuthenticated(request, 1))
             {
-                _importExport->_sessionsOpts[request->client()->localIP().toString() + "totp"] = false;
+
                 return 4;
             }
             else if(_importExport->getTOTPEnabled() && isAuthenticated(request, 2))
             {
-                _importExport->_sessionsOpts[request->client()->localIP().toString() + "totp"] = true;
+
                 return 4;
             }
             else if(!timeSynced && _importExport->getBypassEnabled() && isAuthenticated(request, 3))
             {
-                _importExport->_sessionsOpts[request->client()->localIP().toString() + "totp"] = false;
+
                 return 4;
             }
 
@@ -323,11 +384,7 @@ esp_err_t WebCfgServer::buildTOTPHtml(PsychicRequest *request, PsychicResponse* 
             response.print((String)"<form action=\"" + request->uri() + "\" method=\"post\">");
         }
 
-        if (request->hasParam("totpkey"))
-        {
-            const PsychicWebParameter* p = request->getParam("totpkey");
-            response.print((String)"<input type=\"hidden\" name=\"" + htmlEscape(p->name().c_str()) + "\" value=\"" + htmlEscape(p->value().c_str()) + "\">");
-        }
+        replayFields(request, response);
     }
 
     response.print("<label for=\"totpkey\">TOTP</label><input type=\"text\" id=\"totpkey\" placeholder=\"Enter TOTP code\" name=\"totpkey\">");
@@ -369,7 +426,10 @@ esp_err_t WebCfgServer::buildBypassHtml(PsychicRequest *request, PsychicResponse
 esp_err_t WebCfgServer::buildDuoCheckHtml(PsychicRequest *request, PsychicResponse* resp)
 {
     char valueStr[2];
-    itoa(_importExport->checkDuoAuth(request), valueStr, 10);
+    int type = request->hasParam("type") ? request->getParam("type")->value().toInt() : -1;
+    const String id = request->hasParam("id") ? request->getParam("id")->value() : String();
+    itoa(_importExport->checkDuoAuth(id, request->getCookie(type == 0 ? "duoId" : "duoApproval"),
+                                    approvalOwner(request, type == 0), type), valueStr, 10);
     resp->setCode(200);
     resp->setContentType("text/plain");
     resp->setContent(valueStr);
@@ -402,7 +462,13 @@ esp_err_t WebCfgServer::buildDuoHtml(PsychicRequest *request, PsychicResponse* r
         duoText = "save";
     }
 
-    bool duo = _importExport->startDuoAuth((char*)((String("Approve Nuki Hub ") + duoText).c_str()));
+    char buffer[33];
+    for(int i = 0; i < 4; ++i) sprintf(buffer + i * 8, "%08lx", (unsigned long)esp_random());
+    const bool remember = isAuthenticated(request) && (loginOptions(request) & 1);
+    const String action = type ? approvalAction(request) : String();
+    bool duo = (!type || action.length() == 64) &&
+        _importExport->startDuoAuth((char*)((String("Approve Nuki Hub ") + duoText).c_str()), type,
+                                    buffer, approvalOwner(request, type == 0), action, remember);
 
     if (!duo)
     {
@@ -411,18 +477,11 @@ esp_err_t WebCfgServer::buildDuoHtml(PsychicRequest *request, PsychicResponse* r
     else
     {
         PsychicStreamResponse response(resp, "text/html");
-        char buffer[33];
-        int i;
-        for (i = 0; i < 4; i++)
-        {
-            sprintf(buffer + (i * 8), "%08lx", (unsigned long int)esp_random());
-        }
-
         if(type == 0)
         {
             int64_t durationLength = 60*60*_preferences->getInt(preference_cred_session_lifetime_duo_remember, 720);
 
-            if (!_importExport->_sessionsOpts[request->client()->localIP().toString()])
+            if (!remember)
             {
                 durationLength = _preferences->getInt(preference_cred_session_lifetime_duo, 3600);
             }
@@ -437,9 +496,9 @@ esp_err_t WebCfgServer::buildDuoHtml(PsychicRequest *request, PsychicResponse* r
             }
         }
 
-        _importExport->setDuoCheckIP(request->client()->localIP().toString());
-        _importExport->setDuoCheckId(buffer);
+        else response.setCookie("duoApproval", buffer, 90, _isSSL ? "Secure; HttpOnly; SameSite=Strict" : "HttpOnly; SameSite=Strict");
 
+        response.addHeader("Cache-Control", "no-store");
         response.beginSend();
         String bodyAttributes = "class=\"auth\" data-duo=\"/get?page=duocheck&id=" + String(buffer) + "&type=" + String(type) + "\" data-duo-type=\"" + String(type) + "\" data-duo-label=\"" + duoText + "\"";
         if (type == 1)
@@ -453,12 +512,7 @@ esp_err_t WebCfgServer::buildDuoHtml(PsychicRequest *request, PsychicResponse* r
         {
             response.print((String)"<form id=\"frmrepost\" action=\"" + htmlEscape(request->uri().c_str()) + "\" method=\"post\">");
 
-            if (request->hasParam("submit"))
-            {
-                const PsychicWebParameter* p = request->getParam("submit");
-
-                response.print((String)"<input type=\"hidden\" name=\"" + htmlEscape(p->name().c_str()) + "\" value=\"" + htmlEscape(p->value().c_str()) + "\">");
-            }
+            replayFields(request, response);
             response.print("</form>");
         }
         response.print("</div>");
@@ -478,7 +532,7 @@ bool WebCfgServer::processLogin(PsychicRequest *request, PsychicResponse* resp)
         {
             if (user->value() == _preferences->getString(preference_cred_user, "") && pass->value() == _preferences->getString(preference_cred_password, ""))
             {
-                char buffer[33];
+                char buffer[34];
                 int i;
                 int64_t durationLength = 60*60*_preferences->getInt(preference_cred_session_lifetime_remember, 720);
                 for (i = 0; i < 4; i++)
@@ -490,7 +544,8 @@ bool WebCfgServer::processLogin(PsychicRequest *request, PsychicResponse* resp)
                     durationLength = _preferences->getInt(preference_cred_session_lifetime, 3600);
                 }
 
-                _importExport->_sessionsOpts[request->client()->localIP().toString()] = request->hasParam("remember");
+                buffer[32] = '0' + (request->hasParam("remember") ? 1 : 0) + (request->hasParam("totp") ? 2 : 0);
+                buffer[33] = '\0';
 
                 if (!_isSSL)
                 {
@@ -507,7 +562,6 @@ bool WebCfgServer::processLogin(PsychicRequest *request, PsychicResponse* resp)
                 _sessionProvider->httpSessions()[buffer] = time_us + (durationLength*1000000L);
                 _sessionProvider->saveSessions();
 
-                _importExport->_sessionsOpts[request->client()->localIP().toString() + "totp"] = request->hasParam("totp");
 
                 return true;
             }
@@ -582,7 +636,7 @@ bool WebCfgServer::processTOTP(PsychicRequest *request, PsychicResponse* resp)
                     sprintf(buffer + (i * 8), "%08lx", (unsigned long int)esp_random());
                 }
 
-                if (!_importExport->_sessionsOpts[request->client()->localIP().toString()])
+                if (!isAuthenticated(request) || !(loginOptions(request) & 1))
                 {
                     durationLength = _preferences->getInt(preference_cred_session_lifetime_totp, 3600);
                 }
@@ -953,7 +1007,7 @@ void WebCfgServer::processCredentialsArgs(PsychicRequest *request, ProcessArgsSt
                 state.restartServicesNoReconnect = true;
                 state.clearSession = true;
                 state.newMFA = true;
-                _importExport->_sessionsOpts[request->client()->localIP().toString() + "totp"] = true;
+
             }
         }
     }

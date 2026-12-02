@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <memory>
 #include "ImportExport.h"
 #include "EspMillis.h"
 #include "SPIFFS.h"
@@ -78,11 +79,14 @@ int ImportExport::getBypassGPIOLow()
     return _bypassGPIOLow;
 }
 
-bool ImportExport::startDuoAuth(char* pushType)
+bool ImportExport::startDuoAuth(char* pushType, int type, const String& id, const String& owner,
+                                const String& action, bool remember)
 {
+    std::lock_guard<std::mutex> guard(_duoMutex);
     int64_t timeout = esp_timer_get_time() - (30 * 1000 * 1000L);
-    if(!_duoActiveRequest || timeout > _duoRequestTS)
+    if((!_duoActiveRequest && !_duoApproved) || timeout > _duoRequestTS)
     {
+        _duoActiveRequest = _duoApproved = false;
         DuoAuthLib duoAuth;
         bool duoRequestResult;
         duoAuth.begin(_duoHost.c_str(), _duoIkey.c_str(), _duoSkey.c_str(), &timeinfo);
@@ -91,6 +95,11 @@ bool ImportExport::startDuoAuth(char* pushType)
 
         if(duoRequestResult == true)
         {
+            _duoType = type;
+            _duoRemember = remember;
+            _duoCheckId = id;
+            _duoOwner = owner;
+            _duoAction = action;
             _duoTransactionId = duoAuth.getAuthTxId();
             _duoActiveRequest = true;
             _duoRequestTS = esp_timer_get_time();
@@ -103,17 +112,17 @@ bool ImportExport::startDuoAuth(char* pushType)
             return false;
         }
     }
+    return false; // Another browser or MQTT already owns the pending push.
+}
+
+bool ImportExport::consumeApproval(const String& cookie, const String& owner, const String& action)
+{
+    std::lock_guard<std::mutex> guard(_duoMutex);
+    if(!_duoApproved || cookie.isEmpty() || owner.isEmpty() || cookie != _duoCheckId || owner != _duoOwner ||
+       action.length() != 64 || action != _duoAction || esp_timer_get_time() - _duoRequestTS > 30000000)
+        return false;
+    _duoApproved = false;
     return true;
-}
-
-void ImportExport::setDuoCheckIP(String duoCheckIP)
-{
-    _duoCheckIP = duoCheckIP;
-}
-
-void ImportExport::setDuoCheckId(String duoCheckId)
-{
-    _duoCheckId = duoCheckId;
 }
 
 void ImportExport::saveSessions()
@@ -134,112 +143,58 @@ void ImportExport::saveSessions()
     }
 }
 
-int ImportExport::checkDuoAuth(PsychicRequest *request)
+int ImportExport::checkDuoAuth(const String& id, const String& cookie, const String& owner, int type)
 {
-    const char* duo_host = _duoHost.c_str();
-    const char* duo_ikey = _duoIkey.c_str();
-    const char* duo_skey = _duoSkey.c_str();
-    const char* duo_user = _duoUser.c_str();
-
-    int type = 0;
-    if(request->hasParam("type"))
+    std::lock_guard<std::mutex> guard(_duoMutex);
+    if(!_duoActiveRequest || type < 0 || type != _duoType || id.isEmpty() || owner.isEmpty() || id != _duoCheckId ||
+       id != cookie || owner != _duoOwner || esp_timer_get_time() - _duoRequestTS > 30000000)
+        return 0;
+    DuoAuthLib duo;
+    duo.begin(_duoHost.c_str(), _duoIkey.c_str(), _duoSkey.c_str(), &timeinfo);
+    duo.authStatus(_duoTransactionId);
+    if(duo.pushWaiting()) return 2;
+    _duoActiveRequest = false;
+    _duoTransactionId = "";
+    if(!duo.authSuccessful())
     {
-        const PsychicWebParameter* p = request->getParam("type");
-        if(p->value() != "")
+        if(type == 0 && _preferences->getBool(preference_mfa_reconfigure, false))
         {
-            type = p->value().toInt();
+            _preferences->putBool(preference_cred_duo_enabled, false);
+            _duoEnabled = false;
+            _preferences->putBool(preference_mfa_reconfigure, false);
         }
+        return 0;
     }
-
-    if (request->hasParam("id"))
+    if(type == 0)
     {
-        const PsychicWebParameter* p = request->getParam("id");
-        String id = p->value();
-        DuoAuthLib duoAuth;
-        if(_duoActiveRequest && _duoCheckIP == request->client()->localIP().toString() && id == _duoCheckId)
-        {
-            duoAuth.begin(duo_host, duo_ikey, duo_skey, &timeinfo);
-
-            Log->println("Checking Duo Push Status...");
-            duoAuth.authStatus(_duoTransactionId);
-
-            if(duoAuth.pushWaiting())
-            {
-                Log->println("Duo Push Waiting...");
-                return 2;
-            }
-            else
-            {
-                if (duoAuth.authSuccessful())
-                {
-                    Log->println("Successful Duo MFA Auth");
-                    _duoActiveRequest = false;
-                    _duoTransactionId = "";
-                    _duoCheckIP = "";
-                    _duoCheckId = "";
-
-                    if(type==0)
-                    {
-                        int64_t durationLength = 60*60*_preferences->getInt(preference_cred_session_lifetime_duo_remember, 720);
-
-                        if (!_sessionsOpts[request->client()->localIP().toString()])
-                        {
-                            durationLength = _preferences->getInt(preference_cred_session_lifetime_duo, 3600);
-                        }
-                        struct timeval time;
-                        gettimeofday(&time, NULL);
-                        int64_t time_us = (int64_t)time.tv_sec * 1000000L + (int64_t)time.tv_usec;
-                        _duoSessions[id] = time_us + (durationLength*1000000L);
-                        saveSessions();
-                        if (_preferences->getBool(preference_mfa_reconfigure, false))
-                        {
-                            _preferences->putBool(preference_mfa_reconfigure, false);
-                        }
-                    }
-                    else
-                    {
-                        _sessionsOpts[request->client()->localIP().toString() + "approve"] = true;
-                    }
-                    return 1;
-                }
-                else
-                {
-                    Log->println("Failed Duo MFA Auth");
-                    _duoActiveRequest = false;
-                    _duoTransactionId = "";
-                    _duoCheckIP = "";
-                    _duoCheckId = "";
-
-                    if(type==0)
-                    {
-                        if (_preferences->getBool(preference_mfa_reconfigure, false))
-                        {
-                            _preferences->putBool(preference_cred_duo_enabled, false);
-                            _duoEnabled = false;
-                            _preferences->putBool(preference_mfa_reconfigure, false);
-                        }
-                    }
-                    else
-                    {
-                        _sessionsOpts[request->client()->localIP().toString() + "approve"] = false;
-                    }
-                    return 0;
-                }
-            }
-        }
+        int64_t duration = _duoRemember
+            ? 3600LL * _preferences->getInt(preference_cred_session_lifetime_duo_remember, 720)
+            : _preferences->getInt(preference_cred_session_lifetime_duo, 3600);
+        struct timeval now;
+        gettimeofday(&now, nullptr);
+        _duoSessions[id] = (now.tv_sec + duration) * 1000000LL + now.tv_usec;
+        saveSessions();
+        if(_preferences->getBool(preference_mfa_reconfigure, false))
+            _preferences->putBool(preference_mfa_reconfigure, false);
     }
-    return 0;
+    else
+    {
+        _duoApproved = true;
+        _duoRequestTS = esp_timer_get_time();
+    }
+    return 1;
 }
 
 int ImportExport::checkDuoApprove()
 {
+    std::lock_guard<std::mutex> guard(_duoMutex);
     const char* duo_host = _duoHost.c_str();
     const char* duo_ikey = _duoIkey.c_str();
     const char* duo_skey = _duoSkey.c_str();
     const char* duo_user = _duoUser.c_str();
 
     DuoAuthLib duoAuth;
-    if(_duoActiveRequest)
+    if(_duoActiveRequest && _duoType == -1)
     {
         duoAuth.begin(duo_host, duo_ikey, duo_skey, &timeinfo);
 
@@ -258,7 +213,6 @@ int ImportExport::checkDuoApprove()
                 Log->println("Successful Duo MFA Auth");
                 _duoActiveRequest = false;
                 _duoTransactionId = "";
-                _duoCheckIP = "";
                 _duoCheckId = "";
                 return 1;
             }
@@ -267,7 +221,6 @@ int ImportExport::checkDuoApprove()
                 Log->println("Failed Duo MFA Auth");
                 _duoActiveRequest = false;
                 _duoTransactionId = "";
-                _duoCheckIP = "";
                 _duoCheckId = "";
                 return 0;
             }
@@ -288,17 +241,18 @@ bool ImportExport::checkTOTP(String* totpKey)
 
         _lastCodeCheck = espMillis();
 
-        String key(totpKey->c_str());
+        const String& key = *totpKey;
 
         time_t now;
         time(&now);
         int totpTime = -60;
 
-        while (totpTime <= 60)
+        const bool sixDigits = key.length() == 6 && strspn(key.c_str(), "0123456789") == 6;
+        while (sixDigits && totpTime <= 60)
         {
-            String key2(TOTP::currentOTP(now, _totpKey, 30, 6, totpTime)->c_str());
+            std::unique_ptr<String> expected(TOTP::currentOTP(now, _totpKey, 30, 6, totpTime));
 
-            if(key.toInt() == key2.toInt())
+            if(expected && key == *expected)
             {
                 _invalidCount = 0;
                 Log->println("Successful TOTP MFA Auth");
@@ -518,95 +472,42 @@ void ImportExport::exportNukiHubJson(JsonDocument &json, bool redacted, bool pai
         }
     }
 
-    if(pairing)
+    const auto exportPairing = [&](bool opener)
     {
-        if(nuki)
+        Preferences prefs;
+        PairingBytes bytes{};
+        const char* device = opener ? "Opener" : "Lock";
+        if(!prefs.begin(opener ? "NukiHubopener" : "NukiHub", true) ||
+           prefs.getBytes("bleAddress", bytes.address, sizeof(bytes.address)) != sizeof(bytes.address) ||
+           prefs.getBytes("secretKeyK", bytes.key, sizeof(bytes.key)) != sizeof(bytes.key) ||
+           prefs.getBytes("authorizationId", bytes.authorization, sizeof(bytes.authorization)) != sizeof(bytes.authorization) ||
+           !validPairing(bytes))
         {
-            unsigned char currentBleAddress[6];
-            unsigned char authorizationId[4] = {0x00};
-            unsigned char secretKeyK[32] = {0x00};
-            uint16_t storedPincode = 0000;
-            uint32_t storedUltraPincode = 000000;
-            bool isUltra = false;
-            Preferences nukiBlePref;
-            nukiBlePref.begin("NukiHub", false);
-            nukiBlePref.getBytes("bleAddress", currentBleAddress, 6);
-            nukiBlePref.getBytes("secretKeyK", secretKeyK, 32);
-            nukiBlePref.getBytes("authorizationId", authorizationId, 4);
-            nukiBlePref.getBytes("securityPinCode", &storedPincode, 2);
-            nukiBlePref.getBytes("ultraPinCode", &storedUltraPincode, 4);
-            isUltra = nukiBlePref.getBool("isUltra", false);
-            nukiBlePref.end();
-            char text[255];
-            text[0] = '\0';
-            for(int i = 0 ; i < 6 ; i++)
-            {
-                size_t offset = strlen(text);
-                sprintf(&(text[offset]), "%02x", currentBleAddress[i]);
-            }
-            json["bleAddressLock"] = text;
-            memset(text, 0, sizeof(text));
-            text[0] = '\0';
-            for(int i = 0 ; i < 32 ; i++)
-            {
-                size_t offset = strlen(text);
-                sprintf(&(text[offset]), "%02x", secretKeyK[i]);
-            }
-            json["secretKeyKLock"] = text;
-            memset(text, 0, sizeof(text));
-            text[0] = '\0';
-            for(int i = 0 ; i < 4 ; i++)
-            {
-                size_t offset = strlen(text);
-                sprintf(&(text[offset]), "%02x", authorizationId[i]);
-            }
-            json["authorizationIdLock"] = text;
-            memset(text, 0, sizeof(text));
-            json["securityPinCodeLock"] = storedPincode;
-            json["ultraPinCodeLock"] = storedUltraPincode;
-            json["isUltra"] = isUltra ? "1" : "0";
+            json["pairingWarnings"][device] = "Pairing unavailable; omitted from backup.";
+            return;
         }
-        if(nukiOpener)
+        const auto hex = [&](const char* name, const uint8_t* data, size_t size)
         {
-            unsigned char currentBleAddressOpn[6];
-            unsigned char authorizationIdOpn[4] = {0x00};
-            unsigned char secretKeyKOpn[32] = {0x00};
-            uint16_t storedPincodeOpn = 0000;
-            Preferences nukiBlePref;
-            nukiBlePref.begin("NukiHubopener", false);
-            nukiBlePref.getBytes("bleAddress", currentBleAddressOpn, 6);
-            nukiBlePref.getBytes("secretKeyK", secretKeyKOpn, 32);
-            nukiBlePref.getBytes("authorizationId", authorizationIdOpn, 4);
-            nukiBlePref.getBytes("securityPinCode", &storedPincodeOpn, 2);
-            nukiBlePref.end();
-            char text[255];
-            text[0] = '\0';
-            for(int i = 0 ; i < 6 ; i++)
-            {
-                size_t offset = strlen(text);
-                sprintf(&(text[offset]), "%02x", currentBleAddressOpn[i]);
-            }
-            json["bleAddressOpener"] = text;
-            memset(text, 0, sizeof(text));
-            text[0] = '\0';
-            for(int i = 0 ; i < 32 ; i++)
-            {
-                size_t offset = strlen(text);
-                sprintf(&(text[offset]), "%02x", secretKeyKOpn[i]);
-            }
-            json["secretKeyKOpener"] = text;
-            memset(text, 0, sizeof(text));
-            text[0] = '\0';
-            for(int i = 0 ; i < 4 ; i++)
-            {
-                size_t offset = strlen(text);
-                sprintf(&(text[offset]), "%02x", authorizationIdOpn[i]);
-            }
-            json["authorizationIdOpener"] = text;
-            memset(text, 0, sizeof(text));
-            json["securityPinCodeOpener"] = storedPincodeOpn;
+            char encoded[sizeof(bytes.key) * 2 + 1];
+            for(size_t i = 0; i < size; ++i) snprintf(encoded + i * 2, 3, "%02x", data[i]);
+            json[String(name) + device] = encoded;
+        };
+        hex("bleAddress", bytes.address, sizeof(bytes.address));
+        hex("secretKeyK", bytes.key, sizeof(bytes.key));
+        hex("authorizationId", bytes.authorization, sizeof(bytes.authorization));
+        uint16_t pin;
+        if(prefs.getBytes("securityPinCode", &pin, sizeof(pin)) == sizeof(pin))
+            json[String("securityPinCode") + device] = pin;
+        if(!opener)
+        {
+            uint32_t ultraPin;
+            if(prefs.getBytes("ultraPinCode", &ultraPin, sizeof(ultraPin)) == sizeof(ultraPin))
+                json["ultraPinCodeLock"] = ultraPin;
+            json["isUltra"] = prefs.getBool("isUltra", false) ? "1" : "0";
         }
-    }
+    };
+    if(pairing && nuki) exportPairing(false);
+    if(pairing && nukiOpener) exportPairing(true);
 
     for(const auto& key : bytePrefs)
     {
@@ -632,6 +533,20 @@ void ImportExport::exportNukiHubJson(JsonDocument &json, bool redacted, bool pai
         json[key] = text;
         memset(text, 0, sizeof(text));
     }
+}
+
+bool ImportExport::importSucceeded(const JsonDocument& result, bool& changed)
+{
+    changed = false;
+    bool ok = !result.overflowed() && result["error"].isNull();
+    for(JsonPairConst item : result.as<JsonObjectConst>())
+    {
+        const char* status = item.value().as<const char*>();
+        if(!status) continue;
+        if(strcmp(status, "error") == 0) ok = false;
+        else if(strcmp(status, "changed") == 0 || strcmp(status, "removed") == 0) changed = true;
+    }
+    return ok;
 }
 
 JsonDocument ImportExport::importJson(JsonDocument &doc)
@@ -694,81 +609,28 @@ JsonDocument ImportExport::importJson(JsonDocument &doc)
         {
             continue;
         }
+        const String value = doc[key].as<String>();
+        if(value.isEmpty())
+        {
+            if(_preferences->isKey(key)) json[key] = _preferences->remove(key) ? "removed" : "error";
+            continue;
+        }
+        size_t written;
         if(std::find(boolPrefs.begin(), boolPrefs.end(), key) != boolPrefs.end())
+            written = _preferences->putBool(key, value == "1");
+        else if(std::find(intPrefs.begin(), intPrefs.end(), key) != intPrefs.end())
         {
-            if (doc[key].as<String>().length() > 0)
-            {
-                _preferences->putBool(key, (doc[key].as<String>() == "1" ? true : false));
-                json[key] = "changed";
-            }
-            else
-            {
-                json[key] = "removed";
-                _preferences->remove(key);
-            }
-            continue;
+            if(strcmp(key, preference_cred_bypass_gpio_high) == 0 || strcmp(key, preference_cred_bypass_gpio_low) == 0)
+                parseMfaPin(value.c_str(), _availablePins, pin);
+            else pin = doc[key].as<int>();
+            written = _preferences->putInt(key, pin);
         }
-        if(std::find(intPrefs.begin(), intPrefs.end(), key) != intPrefs.end())
-        {
-            if (doc[key].as<String>().length() > 0)
-            {
-                json[key] = "changed";
-                if(strcmp(key, preference_cred_bypass_gpio_high) == 0 ||
-                   strcmp(key, preference_cred_bypass_gpio_low) == 0)
-                {
-                    parseMfaPin(doc[key].as<String>().c_str(), _availablePins, pin);
-                    _preferences->putInt(key, pin);
-                }
-                else
-                {
-                    _preferences->putInt(key, doc[key].as<int>());
-                }
-            }
-            else
-            {
-                json[key] = "removed";
-                _preferences->remove(key);
-            }
-            continue;
-        }
-        if(std::find(uintPrefs.begin(), uintPrefs.end(), key) != uintPrefs.end())
-        {
-            if (doc[key].as<String>().length() > 0)
-            {
-                json[key] = "changed";
-                _preferences->putUInt(key, doc[key].as<uint32_t>());
-            }
-            else
-            {
-                json[key] = "removed";
-                _preferences->remove(key);
-            }
-            continue;
-        }
-        if(std::find(uint64Prefs.begin(), uint64Prefs.end(), key) != uint64Prefs.end())
-        {
-            if (doc[key].as<String>().length() > 0)
-            {
-                json[key] = "changed";
-                _preferences->putULong64(key, doc[key].as<uint64_t>());
-            }
-            else
-            {
-                json[key] = "removed";
-                _preferences->remove(key);
-            }
-            continue;
-        }
-        if (doc[key].as<String>().length() > 0)
-        {
-            json[key] = "changed";
-            _preferences->putString(key, doc[key].as<String>());
-        }
-        else
-        {
-            json[key] = "removed";
-            _preferences->remove(key);
-        }
+        else if(std::find(uintPrefs.begin(), uintPrefs.end(), key) != uintPrefs.end())
+            written = _preferences->putUInt(key, doc[key].as<uint32_t>());
+        else if(std::find(uint64Prefs.begin(), uint64Prefs.end(), key) != uint64Prefs.end())
+            written = _preferences->putULong64(key, doc[key].as<uint64_t>());
+        else written = _preferences->putString(key, value);
+        json[key] = written ? "changed" : "error";
     }
 
     for(const auto& key : bytePrefs)
@@ -784,8 +646,8 @@ JsonDocument ImportExport::importJson(JsonDocument &doc)
                 json[key] = "error";
                 continue;
             }
-            json[key] = "changed";
-            _preferences->putBytes(key, tmpchar, length);
+            if(length) json[key] = _preferences->putBytes(key, tmpchar, length) == length ? "changed" : "error";
+            else if(_preferences->isKey(key)) json[key] = _preferences->remove(key) ? "removed" : "error";
             memset(tmpchar, 0, sizeof(tmpchar));
         }
     }
@@ -803,293 +665,40 @@ JsonDocument ImportExport::importJson(JsonDocument &doc)
                           sizeof(bytes.authorization) ? "changed" : "error";
     };
     if(restoreLock) storePairing(lockFields, lock);
-    if(!doc["isUltra"].isNull())
+    if(!doc["isUltra"].isNull() && doc["isUltra"].as<String>().length())
+        json["isUltra"] = nukiBlePref.putBool("isUltra", doc["isUltra"].as<String>() == "1") ? "changed" : "error";
+    const auto restorePin = [&](const char* field)
     {
-        if (doc["isUltra"].as<String>().length() >0)
-        {
-            json["isUltra"] = "changed";
-            nukiBlePref.putBool("isUltra", (doc["isUltra"].as<String>() == "1" ? true : false));
-        }
-    }
-    if(!doc["securityPinCodeLock"].isNull())
-    {
-        if(doc["securityPinCodeLock"].as<String>().length() > 0)
-        {
-            json["securityPinCodeLock"] = "changed";
-            uint16_t pincode = doc["securityPinCodeLock"].as<int>();
-            nukiBlePref.putBytes("securityPinCode", &pincode, 2);
-            //_nuki->setPin(doc["securityPinCodeLock"].as<int>());
-        }
-        else
-        {
-            json["securityPinCodeLock"] = "removed";
-            unsigned char pincode[2] = {0x00};
-            nukiBlePref.putBytes("securityPinCode", pincode, 2);
-            //_nuki->setPin(0xffff);
-        }
-    }
+        if(doc[field].isNull()) return;
+        const uint16_t pin = doc[field].as<uint16_t>();
+        json[field] = nukiBlePref.putBytes("securityPinCode", &pin, sizeof(pin)) == sizeof(pin) ? "changed" : "error";
+    };
+    restorePin("securityPinCodeLock");
     if(!doc["ultraPinCodeLock"].isNull())
     {
-        if(doc["ultraPinCodeLock"].as<String>().length() > 0)
-        {
-            json["ultraPinCodeLock"] = "changed";
-            uint32_t ultraPincode = doc["ultraPinCodeLock"].as<int>();
-            nukiBlePref.putBytes("ultraPinCode", &ultraPincode, 4);
-            //_nuki->setUltraPin(doc["ultraPinCodeLock"].as<int>());
-            _preferences->putInt(preference_lock_gemini_pin, doc["ultraPinCodeLock"].as<int>());
-        }
-        else
-        {
-            json["ultraPinCodeLock"] = "removed";
-            unsigned char ultraPincode[4] = {0x00};
-            nukiBlePref.putBytes("ultraPinCode", ultraPincode, 4);
-            _preferences->putInt(preference_lock_gemini_pin, 0);
-        }
+        const uint32_t pin = doc["ultraPinCodeLock"].as<uint32_t>();
+        json["ultraPinCodeLock"] = nukiBlePref.putBytes("ultraPinCode", &pin, sizeof(pin)) == sizeof(pin) ? "changed" : "error";
+        json[preference_lock_gemini_pin] = _preferences->putInt(preference_lock_gemini_pin, pin) ? "changed" : "error";
     }
     nukiBlePref.end();
     nukiBlePref.begin("NukiHubopener", false);
     if(restoreOpener) storePairing(openerFields, opener);
-
-    if(!doc["securityPinCodeOpener"].isNull())
-    {
-        if(doc["securityPinCodeOpener"].as<String>().length() > 0)
-        {
-            json["securityPinCodeOpener"] = "changed";
-            uint16_t pincode = doc["securityPinCodeOpener"].as<int>();
-            nukiBlePref.putBytes("securityPinCode", &pincode, 2);
-            //_nukiOpener->setPin(doc["securityPinCodeOpener"].as<int>());
-        }
-        else
-        {
-            json["securityPinCodeOpener"] = "removed";
-            unsigned char pincode[2] = {0x00};
-            nukiBlePref.putBytes("securityPinCode", pincode, 2);
-            //_nukiOpener->setPin(0xffff);
-        }
-    }
+    restorePin("securityPinCodeOpener");
     nukiBlePref.end();
-    if(!doc["mqtt_ssl.ca"].isNull())
+    for(const char* key : {"mqtt_ssl.ca", "mqtt_ssl.crt", "mqtt_ssl.key", "http_ssl.crt", "http_ssl.key"})
     {
-        if (!SPIFFS.begin(true))
+        if(doc[key].isNull()) continue;
+        const String path = String("/") + key;
+        const String value = doc[key].as<String>();
+        if(!SPIFFS.begin(false)) json[key] = "error";
+        else if(value.isEmpty())
         {
-            Log->println("SPIFFS Mount Failed");
-            json["mqtt_ssl.ca"] = "error";
+            if(SPIFFS.exists(path)) json[key] = SPIFFS.remove(path) ? "removed" : "error";
         }
         else
         {
-            if(doc["mqtt_ssl.ca"].as<String>().length() > 0)
-            {
-                File file = SPIFFS.open("/mqtt_ssl.ca", FILE_WRITE);
-                if (!file)
-                {
-                    Log->println("Failed to open /mqtt_ssl.ca for writing");
-                    json["mqtt_ssl.ca"] = "error";
-                }
-                else
-                {
-                    if (!file.print(doc["mqtt_ssl.ca"].as<String>()))
-                    {
-                        Log->println("Failed to write /mqtt_ssl.ca");
-                        json["mqtt_ssl.crt"] = "error";
-                    }
-                    else
-                    {
-                        json["mqtt_ssl.ca"] = "changed";
-                    }
-                    file.close();
-                }
-            }
-            else
-            {
-                if (!SPIFFS.remove("/mqtt_ssl.ca"))
-                {
-                    Log->println("Failed to delete /mqtt_ssl.ca");
-                    json["mqtt_ssl.crt"] = "error";
-                }
-                else
-                {
-                    json["mqtt_ssl.ca"] = "removed";
-                }
-            }
-        }
-    }
-    if(!doc["mqtt_ssl.crt"].isNull())
-    {
-        if (!SPIFFS.begin(true))
-        {
-            Log->println("SPIFFS Mount Failed");
-            json["mqtt_ssl.crt"] = "error";
-        }
-        else
-        {
-            if(doc["mqtt_ssl.crt"].as<String>().length() > 0)
-            {
-                File file = SPIFFS.open("/mqtt_ssl.crt", FILE_WRITE);
-                if (!file)
-                {
-                    Log->println("Failed to open /mqtt_ssl.crt for writing");
-                    json["mqtt_ssl.crt"] = "error";
-                }
-                else
-                {
-                    if (!file.print(doc["mqtt_ssl.crt"].as<String>()))
-                    {
-                        Log->println("Failed to write /mqtt_ssl.crt");
-                        json["mqtt_ssl.crt"] = "error";
-                    }
-                    else
-                    {
-                        json["mqtt_ssl.crt"] = "changed";
-                    }
-                    file.close();
-                }
-            }
-            else
-            {
-                if (!SPIFFS.remove("/mqtt_ssl.crt"))
-                {
-                    Log->println("Failed to delete /mqtt_ssl.crt");
-                    json["mqtt_ssl.crt"] = "error";
-                }
-                else
-                {
-                    json["mqtt_ssl.crt"] = "removed";
-                }
-            }
-        }
-    }
-    if(!doc["mqtt_ssl.key"].isNull())
-    {
-        if (!SPIFFS.begin(true))
-        {
-            Log->println("SPIFFS Mount Failed");
-            json["mqtt_ssl.key"] = "error";
-        }
-        else
-        {
-            if(doc["mqtt_ssl.key"].as<String>().length() > 0)
-            {
-                File file = SPIFFS.open("/mqtt_ssl.key", FILE_WRITE);
-                if (!file)
-                {
-                    Log->println("Failed to open /mqtt_ssl.key for writing");
-                    json["mqtt_ssl.key"] = "error";
-                }
-                else
-                {
-                    if (!file.print(doc["mqtt_ssl.key"].as<String>()))
-                    {
-                        Log->println("Failed to write /mqtt_ssl.key");
-                        json["mqtt_ssl.key"] = "error";
-                    }
-                    else
-                    {
-                        json["mqtt_ssl.key"] = "changed";
-                    }
-                    file.close();
-                }
-            }
-            else
-            {
-                if (!SPIFFS.remove("/mqtt_ssl.key"))
-                {
-                    Log->println("Failed to delete /mqtt_ssl.key");
-                }
-                else
-                {
-                    json["mqtt_ssl.key"] = "removed";
-                }
-            }
-        }
-    }
-    if(!doc["http_ssl.crt"].isNull())
-    {
-        if (!SPIFFS.begin(true))
-        {
-            Log->println("SPIFFS Mount Failed");
-            json["http_ssl.crt"] = "error";
-        }
-        else
-        {
-            if(doc["http_ssl.crt"].as<String>().length() > 0)
-            {
-                File file = SPIFFS.open("/http_ssl.crt", FILE_WRITE);
-                if (!file)
-                {
-                    Log->println("Failed to open /http_ssl.crt for writing");
-                    json["http_ssl.crt"] = "error";
-                }
-                else
-                {
-                    if (!file.print(doc["http_ssl.crt"].as<String>()))
-                    {
-                        Log->println("Failed to write /http_ssl.crt");
-                        json["http_ssl.crt"] = "error";
-                    }
-                    else
-                    {
-                        json["http_ssl.crt"] = "changed";
-                    }
-                    file.close();
-                }
-            }
-            else
-            {
-                if (!SPIFFS.remove("/http_ssl.crt"))
-                {
-                    Log->println("Failed to delete /http_ssl.crt");
-                    json["http_ssl.crt"] = "error";
-                }
-                else
-                {
-                    json["http_ssl.crt"] = "removed";
-                }
-            }
-        }
-    }
-    if(!doc["http_ssl.key"].isNull())
-    {
-        if (!SPIFFS.begin(true))
-        {
-            Log->println("SPIFFS Mount Failed");
-            json["http_ssl.key"] = "error";
-        }
-        else
-        {
-            if(doc["http_ssl.key"].as<String>().length() > 0)
-            {
-                File file = SPIFFS.open("/http_ssl.key", FILE_WRITE);
-                if (!file)
-                {
-                    Log->println("Failed to open /http_ssl.key for writing");
-                    json["http_ssl.key"] = "error";
-                }
-                else
-                {
-                    if (!file.print(doc["http_ssl.key"].as<String>()))
-                    {
-                        Log->println("Failed to write /http_ssl.key");
-                        json["http_ssl.key"] = "error";
-                    }
-                    else
-                    {
-                        json["http_ssl.key"] = "changed";
-                    }
-                    file.close();
-                }
-            }
-            else
-            {
-                if (!SPIFFS.remove("/http_ssl.key"))
-                {
-                    Log->println("Failed to delete /http_ssl.key");
-                    json["http_ssl.key"] = "error";
-                }
-                else
-                {
-                    json["http_ssl.key"] = "removed";
-                }
-            }
+            File file = SPIFFS.open(path, FILE_WRITE);
+            json[key] = file && file.print(value) == value.length() ? "changed" : "error";
         }
     }
 

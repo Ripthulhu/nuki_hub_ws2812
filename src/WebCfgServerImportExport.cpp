@@ -53,6 +53,12 @@ bool WebCfgServer::processImport(PsychicRequest *request, PsychicResponse* resp,
         }
 
         const JsonDocument result = _importExport->importJson(doc);
+        if(result.overflowed())
+        {
+            message = "Not enough memory to confirm the restore. Some settings may have been saved.";
+            _rebootRequired = true;
+            return false;
+        }
         if(const char* reason = result["error"].as<const char*>())
         {
             message = String(reason) + " No settings were changed.";

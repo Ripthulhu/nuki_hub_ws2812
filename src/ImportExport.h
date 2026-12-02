@@ -4,6 +4,7 @@
 #include "ArduinoJson.h"
 #include <PsychicHttp.h>
 #include <vector>
+#include <mutex>
 
 class ImportExport
 {
@@ -13,9 +14,12 @@ public:
     void exportMqttsJson(JsonDocument &json);
     void exportNukiHubJson(JsonDocument &json, bool redacted = false, bool pairing = false, bool nuki = false, bool nukiOpener = false);
     JsonDocument importJson(JsonDocument &doc);
-    int checkDuoAuth(PsychicRequest *request);
+    static bool importSucceeded(const JsonDocument& result, bool& changed);
+    int checkDuoAuth(const String& id, const String& cookie, const String& owner, int type);
+    bool consumeApproval(const String& cookie, const String& owner, const String& action);
     int checkDuoApprove();
-    bool startDuoAuth(char* pushType = (char*)"");
+    bool startDuoAuth(char* pushType, int type = -1, const String& id = "", const String& owner = "",
+                      const String& action = "", bool remember = false);
     bool getTOTPEnabled();
     bool getBypassEnabled();
     bool checkTOTP(String* totpKey);
@@ -25,11 +29,8 @@ public:
     int getBypassGPIOHigh();
     int getBypassGPIOLow();
     void readSettings();
-    void setDuoCheckIP(String duoCheckIP);
-    void setDuoCheckId(String duoCheckId);
     JsonDocument _duoSessions;
     JsonDocument _totpSessions;
-    JsonDocument _sessionsOpts;
     JsonDocument _bypassSessions;
     int64_t _lastCodeCheck = 0;
     int64_t _lastCodeCheck2 = 0;
@@ -42,7 +43,7 @@ private:
     struct tm timeinfo;
     bool _totpEnabled = false;
     bool _bypassEnabled = false;
-    bool _duoActiveRequest;
+    bool _duoActiveRequest = false;
     bool _duoEnabled = false;
     bool _bypassGPIO = false;
     bool _updateTime = false;
@@ -55,7 +56,11 @@ private:
     String _duoIkey;
     String _duoUser;
     String _duoCheckId;
-    String _duoCheckIP;
+    String _duoOwner, _duoAction;
+    int _duoType = -1;
+    bool _duoRemember = false;
+    bool _duoApproved = false;
+    std::mutex _duoMutex;
     String _totpKey;
     String _bypassKey;
 };

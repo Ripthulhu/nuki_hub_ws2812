@@ -368,7 +368,7 @@ void PsychicRequest::_setUri(const char* uri)
 
   // look for our query separator
   int index = _uri.indexOf('?', 0);
-  if (index) {
+  if (index >= 0) {
     // parse them.
     _query = _uri.substring(index + 1);
     _addParams(_query, false);

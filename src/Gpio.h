@@ -6,6 +6,8 @@
 #include <vector>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/timers.h"
 #include "Ws2812StatusLed.h"
 #include "Ssd1306StatusDisplay.h"
 
@@ -118,13 +120,13 @@ private:
     void IRAM_ATTR onTimer();
     bool IRAM_ATTR isTriggered(const PinEntry& pinEntry);
     GpioAction IRAM_ATTR getGpioAction(const PinEntry& entry) const;
-    static void IRAM_ATTR isrOnTimer();
+    static void sampleInputs(TimerHandle_t);
     static void ws2812Task(void* parameter);
     static void statusDisplayTask(void* parameter);
     void startWs2812Task();
     void pollInputs();
-    static portMUX_TYPE _inputPollMux;
-    static bool _inputPollPending;
+    struct InputEvent { GpioAction action; uint8_t pin; TickType_t sampled; };
+    QueueHandle_t _inputEvents = nullptr;
 
 #if defined(CONFIG_IDF_TARGET_ESP32C3)
     //Based on https://docs.espressif.com/projects/esp-idf/en/latest/esp32c3/api-reference/peripherals/gpio.html and https://www.espressif.com/sites/default/files/documentation/esp32-c3_datasheet_en.pdf
@@ -193,7 +195,7 @@ private:
     static Gpio* _inst;
 
     std::vector<uint8_t> _triggerState;
-    hw_timer_t* timer = nullptr;
+
     TaskHandle_t _ws2812Task = nullptr;
     TaskHandle_t _statusDisplayTask = nullptr;
 

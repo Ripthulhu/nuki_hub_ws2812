@@ -43,7 +43,7 @@
                     if (type === '0' || type === '1') {
                         location.href = '/';
                     } else {
-                        $('#frmrepost').submit();
+                        HTMLFormElement.prototype.submit.call($('#frmrepost'));
                     }
                 }, 2000);
             } else {

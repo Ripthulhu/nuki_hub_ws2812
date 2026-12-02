@@ -459,10 +459,13 @@ void BridgeApi::initializeRestApi(PsychicHttpServer* server)
             return sendJson(resp, json, 400);
         }
 
-        _importExport->importJson(settings);
-        json["success"] = true;
-        json["rebootRequired"] = true;
-        return sendJson(resp, json, 200);
+        const JsonDocument result = _importExport->importJson(settings);
+        bool changed;
+        const bool ok = ImportExport::importSucceeded(result, changed);
+        json["success"] = ok;
+        json["rebootRequired"] = changed;
+        if(!ok) json["result"] = result;
+        return sendJson(resp, json, ok ? 200 : 400);
     });
 }
 

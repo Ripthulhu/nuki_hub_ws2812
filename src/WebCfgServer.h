@@ -143,6 +143,9 @@ private:
     bool processTOTP(PsychicRequest *request, PsychicResponse* resp);
     bool processBypass(PsychicRequest *request, PsychicResponse* resp);
     int doAuthentication(PsychicRequest *request);
+    String approvalOwner(PsychicRequest* request, bool login);
+    bool consumeApproval(PsychicRequest* request);
+    void replayFields(PsychicRequest* request, PsychicStreamResponse& response);
     bool useTOTP(PsychicRequest *request);
     esp_err_t buildCoredumpHtml(PsychicRequest *request, PsychicResponse* resp);
     esp_err_t buildLoginHtml(PsychicRequest *request, PsychicResponse* resp);
