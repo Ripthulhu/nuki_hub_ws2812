@@ -93,7 +93,9 @@ The old MQTT forwarding checkbox does not carry over. Keep port 6053 on your LAN
 The proxy is off by default and never opens an unencrypted listener. It uses
 the same passive scan as Nuki Hub, forwards only advertisements, and exposes no
 Bluetooth connections or lock controls through ESPHome. It sends up to 24
-distinct legacy advertisements per 250 ms and discards stale readings. ESPHome
+distinct legacy advertisements per 250 ms and discards stale readings. Repeats
+of the same address, address type and payload keep the newest signal strength;
+different payloads from the same address share the same bounded batch. ESPHome
 setup is manual by IP, and one Home Assistant connection is supported per hub.
 Tracking can miss packets while Nuki establishes connections or in busy RF
 environments.
@@ -102,6 +104,19 @@ The proxy host test needs the ESPHome API client (`aioesphomeapi==46.2.0`),
 g++, and the system libsodium headers. The Docker-only
 `test/esphome_proxy_home_assistant.py` also checks Bermuda end to end using a
 disposable HA instance and an already running test peer.
+
+## Local inputs and recovery
+
+Wired inputs are debounced independently of MQTT, at 100 ms intervals. Up to
+32 edges can wait for the owner task. Commands older than five seconds are
+discarded rather than operating a door after a prolonged outage. Each OLED
+shows OFFLINE when its device exhausts its Bluetooth retries, and returns to
+the confirmed state on the next successful read.
+
+When exporting pairings, check `pairingWarnings` for any omitted device.
+USB restores with `scripts/sendcfg` wait for the hub's acknowledgement;
+failed or partial restores do not request a reboot. Review the result before
+restarting manually. These acknowledgements require the updated hub firmware.
 
 ## Build and OTA
 

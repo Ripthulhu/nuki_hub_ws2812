@@ -92,7 +92,8 @@ async def check(host):
             assert len(ads) == 23
             assert (ads[0].address, ads[0].address_type, ads[0].rssi) == (0xC01020304000, 1, -62)
             assert bytes(ads[0].data).hex() == "1aff4c00021500112233445566778899aabbccddeeff00010002c5"
-            assert ads[-1].address == 0xC01020304016
+            assert ads[-2].address == 0xC01020304015
+            assert ads[-1].address == ads[0].address and bytes(ads[-1].data) == b"\x02\x01\x06"
             if attempt == 0:
                 await asyncio.wait_for(ping, 5)
             unsubscribe()

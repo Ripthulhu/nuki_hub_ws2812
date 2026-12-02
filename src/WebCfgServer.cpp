@@ -340,10 +340,11 @@ void WebCfgServer::initialize()
             else if (value == "import")
             {
                 String message = "";
-                bool restart = processImport(request, resp, message);
+                bool changed;
+                const bool ok = processImport(request, message, changed);
                 esp_err_t res = buildConfirmHtml(request, resp, message, 10, true);
 
-                if(restart)
+                if(ok && changed)
                 {
                     waitAndProcess(true, 3000);
                     restartEsp(RestartReason::RequestedViaWebServer);
@@ -1073,15 +1074,22 @@ void WebCfgServer::initialize()
             if (value == "import")
             {
                 String message = "";
-                bool restart = processImport(request, resp, message);
+                bool changed;
+                const bool ok = processImport(request, message, changed);
 
                 if(adminKeyValid)
                 {
-                    resp->setCode(200);
+                    JsonDocument result;
+                    result["result"] = ok ? "success" : "error";
+                    result["message"] = message;
+                    result["rebootRequired"] = changed;
+                    String body;
+                    serializeJson(result, body);
+                    resp->setCode(ok ? 200 : 400);
                     resp->setContentType("application/json");
-                    resp->setContent("{ \"result\": \"success\"}");
+                    resp->setContent(body.c_str());
                     esp_err_t res = resp->send();
-                    if(restart)
+                    if(ok && changed)
                     {
                         restartEsp(RestartReason::RequestedViaWebServer);
                     }

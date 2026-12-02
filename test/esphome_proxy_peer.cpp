@@ -22,7 +22,6 @@ int main()
                               0xcc, 0xdd, 0xee, 0xff, 0x00, 0x01, 0x00, 0x02, 0xc5};
     EspHomeProxy::Advertisement batch[EspHomeProxy::Capacity]{};
     NimBLEAdvertisedDevice advertisement;
-    advertisement.payload.assign(beacon, beacon + sizeof(beacon));
     int64_t last = 0;
     int64_t clockOffset = 0;
     const auto start = std::chrono::steady_clock::now();
@@ -34,11 +33,12 @@ int main()
         if(server.readyToPublish() && now - last >= 250)
         {
             last = now;
+            advertisement.payload.assign(beacon, beacon + sizeof(beacon));
             testTime = now - 1500;
             advertisement.setAddress(0xc01020305000);
             scanner->onResult(&advertisement);
             testTime = now;
-            for(size_t i = 0; i < EspHomeProxy::Capacity - 1; ++i)
+            for(size_t i = 0; i < EspHomeProxy::Capacity - 2; ++i)
             {
                 advertisement.setAddress(0xc01020304000 + i);
                 advertisement.payload[24] = i;
@@ -50,6 +50,8 @@ int main()
             advertisement.rssi = -61;
             scanner->onResult(&advertisement);
             advertisement.rssi = -62;
+            scanner->onResult(&advertisement);
+            advertisement.payload = {0x02, 0x01, 0x06};
             scanner->onResult(&advertisement);
             server.publish(batch, scanner->takeAdvertisements(batch, now));
             // Exercise the first server keepalive without a minute-long test.

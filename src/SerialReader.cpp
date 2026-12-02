@@ -98,6 +98,8 @@ void SerialReader::update()
         {
             Serial.println("Receive config start");
             config = "";
+            _deserializationError = -1;
+            json.clear();
             _receivingConfig = true;
         }
     }

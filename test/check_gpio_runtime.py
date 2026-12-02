@@ -28,35 +28,47 @@ source = r'''
 #include <string>
 #include <vector>
 using String = std::string;
-enum class PinRole { Disabled, Ethernet, Ws2812Data, Ssd1306I2c, GeneralOutput };
+#include <deque>
+#include <cstring>
+''' + "enum class PinRole" + (root / "src/Gpio.h").read_text().split("enum class PinRole", 1)[1].split("struct PinEntry", 1)[0] + r'''
 struct PinEntry { uint8_t pin; PinRole role; };
 #define GPIO_IS_VALID_OUTPUT_GPIO(pin) ((pin) != 46)
-bool inIsr = false;
-struct portMUX_TYPE { bool held = false; };
-void enter(portMUX_TYPE* mux) { assert(!mux->held); mux->held = true; }
-void leave(portMUX_TYPE* mux) { assert(mux->held); mux->held = false; }
-void portENTER_CRITICAL_ISR(portMUX_TYPE* mux) { assert(inIsr); enter(mux); }
-void portEXIT_CRITICAL_ISR(portMUX_TYPE* mux) { assert(inIsr); leave(mux); }
-void portENTER_CRITICAL(portMUX_TYPE* mux) { assert(!inIsr); enter(mux); }
-void portEXIT_CRITICAL(portMUX_TYPE* mux) { assert(!inIsr); leave(mux); }
+using TickType_t = unsigned;
+unsigned tick = 0;
+unsigned xTaskGetTickCount() { return tick; }
+#define pdMS_TO_TICKS(t) (t)
+#define pdTRUE 1
+#define LOW 0
+int level = 1;
+int digitalRead(int) { return level; }
 struct Gpio {
     static Gpio* _inst;
-    static bool _inputPollPending;
-    static portMUX_TYPE _inputPollMux;
-    int polls = 0;
+    struct InputEvent { GpioAction action; uint8_t pin; TickType_t sampled; };
+    std::deque<InputEvent> events;
+    std::deque<InputEvent>* _inputEvents = &events;
+    std::vector<PinEntry> _pinConfiguration{{4,PinRole::InputUnlock},{5,PinRole::DoorSensorDoorOpenOnConnected}};
+    std::vector<uint8_t> _triggerState = std::vector<uint8_t>(8);
+    std::vector<GpioAction> delivered;
+    void notify(GpioAction action, int) { delivered.push_back(action); }
+    bool isTriggered(const PinEntry&);
+    GpioAction getGpioAction(const PinEntry&) const;
     const std::vector<uint8_t> _availablePins = {4, 5, 6, 7, 8, 46, 48};
     std::vector<int> getDisabledPins(bool displays) const {
         assert(!displays);
         return {8};
     }
     bool validAccessoryPins(const std::vector<PinEntry>&, int, const std::vector<int>&) const;
-    void onTimer() { assert(!inIsr && !_inputPollMux.held); ++polls; }
-    static void isrOnTimer();
+    void onTimer();
     void pollInputs();
 };
 Gpio* Gpio::_inst = nullptr;
-bool Gpio::_inputPollPending = false;
-portMUX_TYPE Gpio::_inputPollMux;
+int xQueueSend(std::deque<Gpio::InputEvent>* q, const Gpio::InputEvent* e, int) {
+    q->push_back(*e); return 1;
+}
+int xQueueReceive(std::deque<Gpio::InputEvent>* q, Gpio::InputEvent* e, int) {
+    if(q->empty()) return 0;
+    *e = q->front(); q->pop_front(); return 1;
+}
 struct PsychicWebParameter {
     std::string key, text;
     const std::string& value() const { return text; }
@@ -95,7 +107,8 @@ struct WebCfgServer {
     void applySettings(PsychicRequest*, int, int, ProcessArgsState&) {}
 };
 '''
-source += function("src/Gpio.cpp", "void Gpio::isrOnTimer(")
+for signature in ("bool Gpio::isTriggered(", "void Gpio::onTimer(", "GpioAction Gpio::getGpioAction("):
+    source += function("src/Gpio.cpp", signature)
 source += function("src/Gpio.cpp", "void Gpio::pollInputs(")
 source += function("src/Gpio.cpp", "bool Gpio::validAccessoryPins(")
 source += function("src/WebCfgServer.cpp", "bool WebCfgServer::isParameterTrue(")
@@ -106,22 +119,18 @@ source += r'''
 int main() {
     Gpio gpio;
     Gpio::_inst = &gpio;
-    gpio.pollInputs();
-    assert(gpio.polls == 0);
-    inIsr = true;
-    Gpio::isrOnTimer();
-    Gpio::isrOnTimer();
-    assert(gpio.polls == 0 && gpio._inputPollPending);
-    inIsr = false;
-    gpio.pollInputs();
-    assert(gpio.polls == 1 && !gpio._inputPollPending);
-    gpio.pollInputs();
-    assert(gpio.polls == 1);
-    inIsr = true;
-    Gpio::isrOnTimer();
-    inIsr = false;
-    gpio.pollInputs();
-    assert(gpio.polls == 2);
+    auto sample = [&](int v, int n) { level = v; while(n--) { tick += 100; gpio.onTimer(); } };
+    sample(1,3);
+    while(!gpio.events.empty()) gpio.pollInputs();
+    gpio.delivered.clear();
+    sample(0,1); sample(1,3); // Contact bounce is not a press.
+    sample(0,3); sample(1,14); // Press and release entirely while the consumer is busy.
+    assert(gpio.delivered.empty());
+    while(!gpio.events.empty()) gpio.pollInputs();
+    assert((gpio.delivered == std::vector<GpioAction>{GpioAction::Unlock,GpioAction::DoorSensorOpen,GpioAction::DoorSensorClosed}));
+    gpio.delivered.clear();
+    sample(0,3); tick += 5100; gpio.pollInputs();
+    assert(gpio.delivered.empty());
     WebCfgServer web;
     PsychicRequest request;
     assert(!web.isParameterTrue(&request, "SSDENA"));
@@ -166,6 +175,8 @@ int main() {
     assert(!decodePairing("a1b2c3d4e5f6", nullptr, "abcd1234", pairing));
     assert(!decodePairing("a1b2c3d4e5f6", secret.c_str(), "", pairing));
 
+    assert(!decodePairing("a1b2c3d4e5f6", std::string(64,'0').c_str(), "abcd1234", pairing));
+    assert(!decodePairing("000000000000", secret.c_str(), "abcd1234", pairing));
     int pin = 0;
     const std::vector<uint8_t> pins = {4, 5};
     assert(parseMfaPin(" 5 ", &pins, pin) && pin == 5);

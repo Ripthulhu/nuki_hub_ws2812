@@ -143,11 +143,11 @@ void ImportExport::saveSessions()
     }
 }
 
-int ImportExport::checkDuoAuth(const String& id, const String& cookie, const String& owner, int type)
+int ImportExport::checkDuoAuth(const String& cookie, const String& owner, int type)
 {
     std::lock_guard<std::mutex> guard(_duoMutex);
-    if(!_duoActiveRequest || type < 0 || type != _duoType || id.isEmpty() || owner.isEmpty() || id != _duoCheckId ||
-       id != cookie || owner != _duoOwner || esp_timer_get_time() - _duoRequestTS > 30000000)
+    if(!_duoActiveRequest || type < 0 || type != _duoType || cookie.isEmpty() || owner.isEmpty() || cookie != _duoCheckId ||
+       owner != _duoOwner || esp_timer_get_time() - _duoRequestTS > 30000000)
         return 0;
     DuoAuthLib duo;
     duo.begin(_duoHost.c_str(), _duoIkey.c_str(), _duoSkey.c_str(), &timeinfo);
@@ -172,7 +172,7 @@ int ImportExport::checkDuoAuth(const String& id, const String& cookie, const Str
             : _preferences->getInt(preference_cred_session_lifetime_duo, 3600);
         struct timeval now;
         gettimeofday(&now, nullptr);
-        _duoSessions[id] = (now.tv_sec + duration) * 1000000LL + now.tv_usec;
+        _duoSessions[cookie] = (now.tv_sec + duration) * 1000000LL + now.tv_usec;
         saveSessions();
         if(_preferences->getBool(preference_mfa_reconfigure, false))
             _preferences->putBool(preference_mfa_reconfigure, false);

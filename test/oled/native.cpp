@@ -107,6 +107,14 @@ int main(){
     hostCreate(0);now=0;hostLock(0);hostOpener(0);tick(1200);snapshot(original);
     hostCreate(0);now=0;hostLock(0);hostOpener(0);hostRing(1);tick(1200);
     for(int bus=0;bus<2;++bus)check(memdiff(original+bus*512,panels[bus].pixels,512),"Event at zero timestamp is not animated");
+    hostCreate(1000);hostLock(0);hostOpener(0);tick(17000);snapshot(original);
+    for(int offline=0;offline<2;++offline){
+        hostCreate(1000);hostLock(offline==1?8:0);hostOpener(offline==0?7:0);tick(17000);
+        for(int bus=0;bus<2;++bus)check(memdiff(original+bus*512,panels[bus].pixels,512)==(bus==offline),"OFFLINE must change only its own panel");
+        hostLock(0);hostOpener(0);tick(137000);
+        // Same wave/drift phase, well past the recovery transition.
+        for(int bus=0;bus<2;++bus)check(!memdiff(original+bus*512,panels[bus].pixels,512),"Recovered panel did not restore its last confirmed state");
+    }
     start();faultBus=0;faultCount=1;tick(now+40);
     check(panels[0].clock==400000&&panels[1].clock==400000,"I2C error did not fall back to 400kHz");
     int failedFrames=panels[0].frames,healthyFrames=panels[1].frames;

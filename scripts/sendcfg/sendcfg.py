@@ -1,57 +1,44 @@
-import serial
-import time
 import sys
-import os
+import time
+
+import serial
+
+
+def wait_reply(ser, expected, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        reply = ser.readline().decode("utf-8", errors="replace").strip()
+        if reply in expected:
+            return reply
+    raise TimeoutError("Hub did not confirm the restore. No restart requested.")
+
 
 def send_configuration(file_path, port, baudrate=9600, delay=0.1):
-    try:
-        # Open serial port
-        with serial.Serial(port, baudrate, timeout=1) as ser:
-            print(f"Opened serial port {port} at {baudrate} baud.")
-
-            ser.write("-- NUKI HUB CONFIG START --\n".encode('utf-8'))
-
-            # Read configuration file and send line by line
-            with open(file_path, 'r') as file:
-                for line in file:
-                    ser.write(line.encode('utf-8'))  # Send line
-                    ser.write("\n".encode('utf-8'))  # Send new line
-                    print(f"Sent: {line.strip()}")
-                    time.sleep(delay)  # Optional delay between lines
-
-            ser.write("-- NUKI HUB CONFIG END --\n".encode('utf-8'))
+    with open(file_path, encoding="utf-8") as config, serial.Serial(port, baudrate, timeout=1) as ser:
+        ser.reset_input_buffer()
+        ser.write(b"-- NUKI HUB CONFIG START --\n")
+        wait_reply(ser, {"Receive config start"})
+        for line in config:
+            ser.write(line.rstrip("\r\n").encode("utf-8") + b"\n")
             time.sleep(delay)
-            print("Configuration sent.")
+        ser.write(b"-- NUKI HUB CONFIG END --\n")
+        wait_reply(ser, {"Receive config end"})
+        ser.write(b"savecfg\n")
+        result = wait_reply(ser, {"Configuration saved", "No settings changed", "Configuration not saved",
+                                  "Configuration partially saved", "Invalid configuration JSON; not saved"})
+        if result == "Configuration saved":
+            ser.write(b"reset\n")
+            print("Configuration saved. Restart requested.")
+        elif result == "No settings changed":
+            print(result + ". No restart needed.")
+        else:
+            raise ValueError(result + ". No restart requested.")
 
-            # persist previously sent configuration
-            ser.write("savecfg\n".encode('utf-8'))
-            time.sleep(delay)
-            print("Configuration saved.")
-
-            # restart ESP
-            ser.write("reset\n".encode('utf-8'))
-            print("ESP restarted.")
-            time.sleep(1)
-
-    except serial.SerialException as e:
-        print(f"Serial error: {e}")
-    except FileNotFoundError:
-        print(f"File not found: {file_path}")
-    except Exception as e:
-        print(f"Unexpected error: {e}")
 
 if __name__ == "__main__":
-
-    if(len(sys.argv) < 2):
-        print("Usage: sendcfg.py <port> <file>")
-        sys.exit(1)
-
-    config_file = sys.argv[2]
-    if(not os.path.isfile(config_file)):
-        print(f"File not found: {config_file}")
-        sys.exit(2)
-
-    serial_port = sys.argv[1]
-    baud_rate = 115200
-
-    send_configuration(config_file, serial_port, baud_rate)
+    if len(sys.argv) != 3:
+        sys.exit("Usage: sendcfg.py <port> <file>")
+    try:
+        send_configuration(sys.argv[2], sys.argv[1], 115200)
+    except (OSError, ValueError, serial.SerialException) as error:
+        sys.exit(str(error))

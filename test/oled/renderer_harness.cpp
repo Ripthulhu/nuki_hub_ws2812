@@ -26,11 +26,11 @@ void hostCreate(int now) {
 }
 void hostTick(int now) { hostNow = now; display->update(); }
 void hostLock(int status) {
-    const char* states[] = {"LOCKED", "UNLOCKED", "LOCKING", "UNLOCKING", "UNLATCHING", "UNLATCHED", "MOTOR BLOCKED", "UNKNOWN"};
+    const char* states[] = {"LOCKED", "UNLOCKED", "LOCKING", "UNLOCKING", "UNLATCHING", "UNLATCHED", "MOTOR BLOCKED", "UNKNOWN", "OFFLINE"};
     display->setLockStatus(states[status]);
 }
 void hostOpener(int status) {
-    const char* states[] = {"ONLINE", "RTO ACTIVE", "CM ACTIVE", "OPENING", "OPEN", "CLOSED", "UNKNOWN"};
+    const char* states[] = {"ONLINE", "RTO ACTIVE", "CM ACTIVE", "OPENING", "OPEN", "CLOSED", "UNKNOWN", "OFFLINE"};
     display->setOpenerStatus(states[status]);
 }
 void hostRing(int locked) { display->triggerDoorbell(locked); }

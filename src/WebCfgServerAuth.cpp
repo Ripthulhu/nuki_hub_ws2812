@@ -356,6 +356,7 @@ esp_err_t WebCfgServer::buildTOTPHtml(PsychicRequest *request, PsychicResponse* 
     }
 
     PsychicStreamResponse response(resp, "text/html");
+    response.addHeader("Cache-Control", "no-store");
     response.beginSend();
     buildHtmlHeader(&response, "", "class=\"auth\"");
     response.print("<div class=\"auth-card\"><h2>Nuki Hub TOTP</h2>");
@@ -427,8 +428,7 @@ esp_err_t WebCfgServer::buildDuoCheckHtml(PsychicRequest *request, PsychicRespon
 {
     char valueStr[2];
     int type = request->hasParam("type") ? request->getParam("type")->value().toInt() : -1;
-    const String id = request->hasParam("id") ? request->getParam("id")->value() : String();
-    itoa(_importExport->checkDuoAuth(id, request->getCookie(type == 0 ? "duoId" : "duoApproval"),
+    itoa(_importExport->checkDuoAuth(request->getCookie(type == 0 ? "duoId" : "duoApproval"),
                                     approvalOwner(request, type == 0), type), valueStr, 10);
     resp->setCode(200);
     resp->setContentType("text/plain");
@@ -500,7 +500,7 @@ esp_err_t WebCfgServer::buildDuoHtml(PsychicRequest *request, PsychicResponse* r
 
         response.addHeader("Cache-Control", "no-store");
         response.beginSend();
-        String bodyAttributes = "class=\"auth\" data-duo=\"/get?page=duocheck&id=" + String(buffer) + "&type=" + String(type) + "\" data-duo-type=\"" + String(type) + "\" data-duo-label=\"" + duoText + "\"";
+        String bodyAttributes = "class=\"auth\" data-duo=\"/get?page=duocheck&type=" + String(type) + "\" data-duo-type=\"" + String(type) + "\" data-duo-label=\"" + duoText + "\"";
         if (type == 1)
         {
             bodyAttributes += " data-duo-open=\"" + htmlEscape(request->uri().c_str()) + "\"";

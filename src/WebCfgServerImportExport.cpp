@@ -35,9 +35,9 @@ esp_err_t WebCfgServer::buildImportExportHtml(PsychicRequest *request, PsychicRe
     return response.endSend();
 }
 
-bool WebCfgServer::processImport(PsychicRequest *request, PsychicResponse* resp, String& message)
+bool WebCfgServer::processImport(PsychicRequest *request, String& message, bool& configChanged)
 {
-    bool configChanged = false;
+    configChanged = false;
 
     if(request->hasParam("importjson"))
     {
@@ -49,10 +49,11 @@ bool WebCfgServer::processImport(PsychicRequest *request, PsychicResponse* resp,
         {
             Log->println("Invalid JSON for import");
             message = "Invalid JSON, config not changed";
-            return configChanged;
+            return false;
         }
 
         const JsonDocument result = _importExport->importJson(doc);
+        const bool ok = ImportExport::importSucceeded(result, configChanged);
         if(result.overflowed())
         {
             message = "Not enough memory to confirm the restore. Some settings may have been saved.";
@@ -73,18 +74,19 @@ bool WebCfgServer::processImport(PsychicRequest *request, PsychicResponse* resp,
                 if(errors.length()) errors += ", ";
                 errors += htmlEscape(field.key().c_str());
             }
-            else if(status != nullptr)
-            {
-                configChanged = true;
-            }
         }
-        if(errors.length())
+        if(!ok)
         {
             message = "Could not import: " + errors;
             if(configChanged) message += ". Other settings were saved and require a reboot.";
             _rebootRequired |= configChanged;
-            return configChanged;
+            return false;
         }
+    }
+    else
+    {
+        message = "Missing configuration; nothing was saved.";
+        return false;
     }
 
     if(configChanged)
@@ -94,10 +96,10 @@ bool WebCfgServer::processImport(PsychicRequest *request, PsychicResponse* resp,
     }
     else
     {
-        message = "Configuration saved and applied.";
+        message = "No settings changed.";
     }
 
-    return configChanged;
+    return true;
 }
 
 esp_err_t WebCfgServer::sendSettings(PsychicRequest *request, PsychicResponse* resp, bool adminKey)

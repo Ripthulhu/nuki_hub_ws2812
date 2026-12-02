@@ -15,7 +15,7 @@ public:
     void exportNukiHubJson(JsonDocument &json, bool redacted = false, bool pairing = false, bool nuki = false, bool nukiOpener = false);
     JsonDocument importJson(JsonDocument &doc);
     static bool importSucceeded(const JsonDocument& result, bool& changed);
-    int checkDuoAuth(const String& id, const String& cookie, const String& owner, int type);
+    int checkDuoAuth(const String& cookie, const String& owner, int type);
     bool consumeApproval(const String& cookie, const String& owner, const String& action);
     int checkDuoApprove();
     bool startDuoAuth(char* pushType, int type = -1, const String& id = "", const String& owner = "",
