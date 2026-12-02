@@ -1940,7 +1940,7 @@ void HomeAssistantDiscovery::publishHASSConfigAccessLog(char *deviceType, const 
     {
         { (char*)"ic", (char*)"mdi:format-list-bulleted" },
         { (char*)"json_attr_t", (char*)rollingSate.c_str() },
-        { (char*)"val_tpl", (char*)"{{value_json.index}}" }
+        { (char*)"val_tpl", (char*)"{{ value_json.index if value_json is defined and value_json is mapping and value_json.index is number else (this.state if this is defined and this is not none else 'unknown') }}" }
     });
 }
 
